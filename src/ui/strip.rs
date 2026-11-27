@@ -38,7 +38,7 @@ impl Render for DragPreview {
 }
 
 /// Editable single-line text fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     ProfileName,
     RollName(RollId),
@@ -509,13 +509,13 @@ impl FrontierApp {
 
     pub(super) fn start_field(&mut self, f: Field) {
         self.commit_field();
-        self.editing = Some((f, self.field_value(f)));
+        self.editing = Some((f, TextEdit::new(self.field_value(f))));
     }
 
     /// Write the field being edited back to its owner.
     pub(super) fn commit_field(&mut self) {
-        let Some((f, text)) = self.editing.take() else { return };
-        let text = text.trim().to_string();
+        let Some((f, edit)) = self.editing.take() else { return };
+        let text = edit.text.trim().to_string();
         match f {
             Field::ProfileName => {
                 if !text.is_empty() {
@@ -549,8 +549,14 @@ impl FrontierApp {
     }
 
     pub(super) fn field_key(&mut self, k: &gpui::Keystroke, cx: &mut Context<Self>) {
-        let Some((field, text)) = self.editing.as_mut() else { return };
+        let Some((field, edit)) = self.editing.as_mut() else { return };
         let field = *field;
+        let m = k.modifiers;
+        // ⌥ jumps by word on macOS, Ctrl elsewhere; ⌘ (Home/End) by line.
+        let word = if cfg!(target_os = "macos") { m.alt } else { m.control };
+        let line = cfg!(target_os = "macos") && m.platform;
+        let digits_only = matches!(field, Field::RollIso(_));
+        let room = |e: &TextEdit| 48usize.saturating_sub(e.text.chars().count() - e.selected_text().chars().count());
         match k.key.as_str() {
             "enter" => {
                 self.commit_field();
@@ -560,27 +566,61 @@ impl FrontierApp {
             }
             "tab" => {
                 self.commit_field();
+                let order = |r| [Field::RollName(r), Field::RollFilm(r), Field::RollIso(r), Field::RollNotes(r)];
                 let next = match field {
-                    Field::RollName(r) => Some(Field::RollFilm(r)),
-                    Field::RollFilm(r) => Some(Field::RollIso(r)),
-                    Field::RollIso(r) => Some(Field::RollNotes(r)),
+                    Field::RollName(r) | Field::RollFilm(r) | Field::RollIso(r) | Field::RollNotes(r) => {
+                        let o = order(r);
+                        let i = o.iter().position(|x| *x == field).unwrap_or(0);
+                        let j = if m.shift { i.checked_sub(1) } else { (i + 1 < o.len()).then_some(i + 1) };
+                        j.map(|j| o[j])
+                    }
                     _ => None,
                 };
                 if let Some(n) = next {
                     self.start_field(n);
+                    if let Some((_, e)) = self.editing.as_mut() {
+                        e.select_all();
+                    }
                 }
             }
             "escape" => self.editing = None,
-            "backspace" => {
-                text.pop();
+            "backspace" if line => {
+                let c = edit.cursor;
+                edit.set_cursor(0, true);
+                edit.set_cursor(c, false);
+                edit.anchor = 0;
+                edit.insert("");
+            }
+            "backspace" => edit.backspace(word),
+            "delete" => edit.delete(word),
+            "left" if line => edit.set_cursor(0, m.shift),
+            "right" if line => edit.set_cursor(usize::MAX, m.shift),
+            "left" => edit.left(m.shift, word),
+            "right" => edit.right(m.shift, word),
+            "home" | "up" => edit.set_cursor(0, m.shift),
+            "end" | "down" => edit.set_cursor(usize::MAX, m.shift),
+            "a" if m.secondary() => edit.select_all(),
+            "c" | "x" if m.secondary() => {
+                if edit.has_selection() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(edit.selected_text().to_string()));
+                    if k.key == "x" {
+                        edit.insert("");
+                    }
+                }
+            }
+            "v" if m.secondary() => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let t: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !digits_only || c.is_ascii_digit()).collect();
+                    let t: String = t.chars().take(room(edit)).collect();
+                    edit.insert(&t);
+                }
             }
             _ => {
-                if !k.modifiers.platform && !k.modifiers.control {
+                if !m.platform && !m.control {
                     if let Some(c) = &k.key_char {
-                        let digits_only = matches!(field, Field::RollIso(_));
-                        let ok = !digits_only || c.chars().all(|c| c.is_ascii_digit());
-                        if ok && text.chars().count() < 48 {
-                            text.push_str(c);
+                        let ok = !c.chars().any(char::is_control) && (!digits_only || c.chars().all(|c| c.is_ascii_digit()));
+                        if ok && room(edit) >= c.chars().count() {
+                            edit.insert(c);
                         }
                     }
                 }
@@ -589,11 +629,61 @@ impl FrontierApp {
         cx.notify();
     }
 
-    /// A click-to-edit text field.
-    pub(super) fn text_field(&self, id: &'static str, f: Field, placeholder: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = self.editing.as_ref().filter(|(ef, _)| *ef == f).map(|(_, t)| t.clone());
-        let value = editing.clone().unwrap_or_else(|| self.field_value(f));
-        let empty = value.is_empty();
+    /// Caret position for a window x coordinate over a field.
+    fn field_index_at(&self, f: Field, x: Pixels) -> usize {
+        let l = self.layout.borrow();
+        match l.fields.get(&f) {
+            Some(g) if g.is_text => g.line.closest_index_for_x(x - px(g.text_x)),
+            _ => 0,
+        }
+    }
+
+    fn field_mouse_down(&mut self, f: Field, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.as_ref().map(|e| e.0) != Some(f) {
+            self.start_field(f);
+        }
+        let at = self.field_index_at(f, ev.position.x);
+        if let Some((_, e)) = self.editing.as_mut() {
+            match ev.click_count {
+                2 => e.select_word(at),
+                n if n >= 3 => e.select_all(),
+                _ => e.set_cursor(at, ev.modifiers.shift),
+            }
+        }
+        if ev.click_count < 2 {
+            self.drag = Some(Drag::TextSelect(f));
+        }
+        window.focus(&self.focus);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Extend the selection while the mouse is held down in a field.
+    pub(super) fn field_drag(&mut self, f: Field, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.field_index_at(f, pos.x);
+        if let Some((ef, e)) = self.editing.as_mut() {
+            if *ef == f && e.cursor != at {
+                e.set_cursor(at, true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// A single-line text box: click to place the caret, drag or
+    /// double-click to select. The placeholder only shows while the field
+    /// is empty and not being edited.
+    pub(super) fn text_field(&self, id: &'static str, field: Field, placeholder: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let edit = self.editing.as_ref().filter(|(ef, _)| *ef == field).map(|(_, e)| e.clone());
+        let editing = edit.is_some();
+        let value = edit.as_ref().map(|e| e.text.clone()).unwrap_or_else(|| self.field_value(field));
+        let is_text = !value.is_empty();
+        let (shown, color) = match (is_text, editing) {
+            (true, _) => (value, t::text()),
+            (false, false) => (placeholder.to_string(), t::text_faint()),
+            (false, true) => (String::new(), t::text()),
+        };
+        let sel = edit.as_ref().map(|e| (e.selection(), e.cursor));
+        let layout = self.layout.clone();
         div()
             .id(id)
             .flex()
@@ -605,21 +695,50 @@ impl FrontierApp {
             .bg(t::bg())
             .text_size(px(12.0))
             .cursor(CursorStyle::IBeam)
-            .when(editing.is_some(), |d| d.border_color(t::accent()))
-            .when(editing.is_none(), |d| d.border_color(t::border()).hover(|s| s.border_color(t::track())))
+            .when(editing, |d| d.border_color(t::accent()))
+            .when(!editing, |d| d.border_color(t::border()).hover(|s| s.border_color(t::track())))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.field_mouse_down(field, ev, window, cx)))
             .child(
-                div()
-                    .text_color(if empty { t::text_faint() } else { t::text() })
-                    .child(if empty { placeholder.to_string() } else { value }),
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let style = window.text_style();
+                        let font_size = style.font_size.to_pixels(window.rem_size());
+                        let run = gpui::TextRun { len: shown.len(), font: style.font(), color: color.into(), background_color: None, underline: None, strikethrough: None };
+                        let runs = if shown.is_empty() { vec![] } else { vec![run] };
+                        let line = window.text_system().shape_line(shown.into(), font_size, &runs, None);
+                        let (bx, bw) = (f(bounds.origin.x), f(bounds.size.width));
+                        // Scroll just enough to keep the caret in view.
+                        let prev = layout.borrow().fields.get(&field).map_or(0.0, |g| g.scroll);
+                        let caret_x = sel.as_ref().map(|(_, c)| f(line.x_for_index(*c)));
+                        let max_scroll = (f(line.width) - bw + 2.0).max(0.0);
+                        let scroll = match caret_x {
+                            Some(cx_) => prev.min(cx_).max(cx_ - bw + 2.0).clamp(0.0, max_scroll),
+                            None => 0.0,
+                        };
+                        let text_x = bx - scroll;
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            if let Some((r, c)) = &sel {
+                                if r.is_empty() {
+                                    let x = text_x + f(line.x_for_index(*c));
+                                    let h = (f(font_size) * 1.25).min(f(bounds.size.height));
+                                    let y = f(bounds.origin.y) + (f(bounds.size.height) - h) / 2.0;
+                                    window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y)), size(px(1.0), px(h))), t::accent()));
+                                } else {
+                                    let (x0, x1) = (f(line.x_for_index(r.start)), f(line.x_for_index(r.end)));
+                                    let h = (f(font_size) * 1.4).min(f(bounds.size.height));
+                                    let y = f(bounds.origin.y) + (f(bounds.size.height) - h) / 2.0;
+                                    window.paint_quad(gpui::fill(Bounds::new(point(px(text_x + x0), px(y)), size(px(x1 - x0), px(h))), t::selection()));
+                                }
+                            }
+                            line.paint(point(px(text_x), bounds.origin.y), bounds.size.height, window, cx).ok();
+                        });
+                        layout.borrow_mut().fields.insert(field, FieldGeom { line, text_x, scroll, is_text });
+                    },
+                )
+                .flex_1()
+                .h_full(),
             )
-            .when(editing.is_some(), |d| d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(t::accent())))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.editing.as_ref().map(|e| e.0) != Some(f) {
-                    this.start_field(f);
-                }
-                window.focus(&this.focus);
-                cx.notify();
-            }))
     }
 
     // ───────────────────────────── rendering ─────────────────────────────
@@ -1007,7 +1126,7 @@ impl FrontierApp {
         let rname = r.name.clone();
         let whole_roll_selected = !r.frames.is_empty() && r.frames.iter().all(|f| self.selected.contains(f));
         Some(
-            section("Roll")
+            section_body()
                 .child(
                     div()
                         .flex()

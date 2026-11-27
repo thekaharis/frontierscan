@@ -21,6 +21,7 @@ mod strip;
 use strip::*;
 #[path = "catalog_ui.rs"]
 mod catalog_ui;
+use super::text_edit::TextEdit;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -86,6 +87,18 @@ enum Drag {
     Crop { handle: CropHandle, start: (f32, f32), orig: CropRect },
     /// Drawing a horizon line (normalised image coordinates).
     Horizon { start: (f32, f32) },
+    /// Selecting text with the mouse held down.
+    TextSelect(Field),
+}
+
+/// Where a text field's line was painted, for mapping clicks to the caret.
+struct FieldGeom {
+    line: gpui::ShapedLine,
+    /// Window x of the text's start (after scrolling).
+    text_x: f32,
+    scroll: f32,
+    /// False when the field shows its placeholder.
+    is_text: bool,
 }
 
 /// Element geometry captured during paint, used to map mouse positions.
@@ -95,7 +108,19 @@ struct Layout {
     curve: Option<Bounds<Pixels>>,
     image_rect: Option<Bounds<Pixels>>,
     viewer: Option<Bounds<Pixels>>,
+    /// Centre and size of the image at 100% ("fit"), before zoom and pan.
+    fit: Option<(Point<Pixels>, (f32, f32))>,
+    fields: HashMap<Field, FieldGeom>,
 }
+
+/// How far the viewer can zoom out (a fraction of the fitted size).
+const MIN_ZOOM: f32 = 0.2;
+const MAX_ZOOM: f32 = 8.0;
+/// Space kept free below the image for the floating toolbar, and for the
+/// toolbar plus the straighten bar while cropping, so that at 100% the
+/// whole image is visible and nothing covers it.
+const TOOLBAR_SPACE: f32 = 64.0;
+const CROP_BARS_SPACE: f32 = 122.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExportKind {
@@ -120,7 +145,9 @@ pub struct FrontierApp {
     curve_channel: CurveChannel,
     profiles: Vec<Profile>,
     builtin: Vec<Profile>,
-    editing: Option<(Field, String)>,
+    editing: Option<(Field, TextEdit)>,
+    /// Sidebar sections folded closed (remembered between launches).
+    collapsed: HashSet<&'static str>,
     pending_profile: Option<String>,
     model: Strip,
     selected: Vec<FrameId>,
@@ -173,6 +200,7 @@ impl FrontierApp {
             profiles: engine::load_profiles(),
             builtin: builtin_profiles(),
             editing: None,
+            collapsed: load_collapsed(),
             pending_profile: None,
             model: Strip::default(),
             selected: Vec::new(),
@@ -285,6 +313,25 @@ impl FrontierApp {
                     }
                 }
                 "multi" => self.selected = self.order(),
+                "zoomout" => self.zoom = 0.5,
+                "collapse" => {
+                    self.collapsed.insert("Film");
+                    self.collapsed.insert("Color");
+                }
+                "field" => {
+                    if let Some(r) = self.model.rolls.first().map(|r| r.id) {
+                        self.start_field(Field::RollNotes(r));
+                    }
+                }
+                "fieldsel" => {
+                    if let Some(r) = self.model.rolls.first().map(|r| r.id) {
+                        self.start_field(Field::RollFilm(r));
+                        if let Some((_, e)) = self.editing.as_mut() {
+                            e.set_cursor(6, false);
+                            e.set_cursor(12, true);
+                        }
+                    }
+                }
                 "straighten" => {
                     self.tool = Tool::Crop;
                     self.leveling = true;
@@ -851,6 +898,7 @@ impl FrontierApp {
             Drag::CurvePoint(idx) => self.drag_curve_point(idx, ev.position, cx),
             Drag::Pan { start, pan } => {
                 self.pan = (pan.0 + f(ev.position.x - start.x), pan.1 + f(ev.position.y - start.y));
+                self.clamp_pan();
                 cx.notify();
             }
             Drag::Crop { handle, start, orig } => self.drag_crop(handle, start, orig, ev.position, cx),
@@ -860,6 +908,7 @@ impl FrontierApp {
                     cx.notify();
                 }
             }
+            Drag::TextSelect(field) => self.field_drag(field, ev.position, cx),
         }
     }
 
@@ -873,7 +922,8 @@ impl FrontierApp {
                     cx.notify();
                 }
                 Drag::Horizon { .. } => self.finish_horizon(cx),
-                Drag::Pan { .. } => {}
+                Drag::Pan { .. } => cx.notify(),
+                Drag::TextSelect(_) => {}
                 _ => self.end_gesture(cx),
             }
         }
@@ -963,16 +1013,18 @@ impl FrontierApp {
                 self.drag = Some(Drag::Crop { handle, start: (x, y), orig: c });
             }
             _ => {
+                // The background is a canvas: drag anywhere to move the image.
                 if ev.click_count >= 2 {
-                    if self.zoom > 1.01 {
+                    if self.zoom != 1.0 || self.pan != (0.0, 0.0) {
                         self.zoom = 1.0;
                         self.pan = (0.0, 0.0);
                     } else {
                         self.zoom_at(2.5, ev.position);
                     }
                     cx.notify();
-                } else if self.zoom > 1.0 {
+                } else {
                     self.drag = Some(Drag::Pan { start: ev.position, pan: self.pan });
+                    cx.notify();
                 }
             }
         }
@@ -1026,31 +1078,48 @@ impl FrontierApp {
     }
 
     fn zoom_at(&mut self, new_zoom: f32, pos: Point<Pixels>) {
-        let new_zoom = new_zoom.clamp(1.0, 8.0);
-        if let Some(v) = self.layout.borrow().viewer {
+        let new_zoom = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        // snap to exactly 100% when passing through it
+        let new_zoom = if (new_zoom - 1.0).abs() < 0.02 { 1.0 } else { new_zoom };
+        if let Some((c, _)) = self.layout.borrow().fit {
             // keep the point under the cursor fixed
-            let cx0 = f(v.origin.x) + f(v.size.width) / 2.0 + self.pan.0;
-            let cy0 = f(v.origin.y) + f(v.size.height) / 2.0 + self.pan.1;
             let k = new_zoom / self.zoom;
-            let dx = f(pos.x) - cx0;
-            let dy = f(pos.y) - cy0;
+            let dx = f(pos.x) - (f(c.x) + self.pan.0);
+            let dy = f(pos.y) - (f(c.y) + self.pan.1);
             self.pan.0 -= dx * (k - 1.0);
             self.pan.1 -= dy * (k - 1.0);
         }
         self.zoom = new_zoom;
-        if self.zoom <= 1.0 {
-            self.pan = (0.0, 0.0);
-        }
+        self.clamp_pan();
+    }
+
+    /// Keep part of the image on screen however far it is moved.
+    fn clamp_pan(&mut self) {
+        let l = self.layout.borrow();
+        let (Some(v), Some((c, (fw, fh)))) = (l.viewer, l.fit) else { return };
+        let keep: f32 = 80.0;
+        let (w, h) = (fw * self.zoom, fh * self.zoom);
+        // distance from the fit centre to the viewer edges
+        let (left, right) = (f(c.x) - f(v.origin.x), f(v.origin.x) + f(v.size.width) - f(c.x));
+        let (top, bottom) = (f(c.y) - f(v.origin.y), f(v.origin.y) + f(v.size.height) - f(c.y));
+        let lim = |lo: f32, hi: f32, half: f32| (-(lo + half - keep.min(half * 2.0)).max(0.0), (hi + half - keep.min(half * 2.0)).max(0.0));
+        let (x0, x1) = lim(left, right, w / 2.0);
+        let (y0, y1) = lim(top, bottom, h / 2.0);
+        self.pan = (self.pan.0.clamp(x0, x1), self.pan.1.clamp(y0, y1));
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let precise = matches!(ev.delta, gpui::ScrollDelta::Pixels(_));
         let d = ev.delta.pixel_delta(px(16.0));
-        if ev.modifiers.platform || ev.modifiers.control || self.zoom <= 1.0 {
+        // Mouse wheels and ⌘/Ctrl-scroll (also Windows touchpad pinch) zoom;
+        // two-finger trackpad scrolling moves the image around the canvas.
+        if ev.modifiers.platform || ev.modifiers.control || !precise {
             let factor = (1.0 - f(d.y) * 0.004).clamp(0.8, 1.25);
             self.zoom_at(self.zoom * factor, ev.position);
         } else {
             self.pan.0 += f(d.x);
             self.pan.1 += f(d.y);
+            self.clamp_pan();
         }
         cx.notify();
     }
@@ -1178,19 +1247,35 @@ impl FrontierApp {
 
 // ───────────────────────────── widgets ─────────────────────────────
 
+fn ui_state_path() -> PathBuf {
+    engine::profiles_dir().with_file_name("sidebar.json")
+}
+
+fn load_collapsed() -> HashSet<&'static str> {
+    let names: Vec<String> = std::fs::read_to_string(ui_state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    SECTIONS.iter().copied().filter(|s| names.iter().any(|n| n == s)).collect()
+}
+
+fn save_collapsed(c: &HashSet<&'static str>) {
+    let names: Vec<&str> = SECTIONS.iter().copied().filter(|s| c.contains(s)).collect();
+    let p = ui_state_path();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(p, serde_json::to_string(&names).unwrap_or_default()).ok();
+}
+
 fn label(s: impl Into<SharedString>) -> gpui::Div {
     div().text_size(px(11.5)).text_color(t::text_muted()).child(s.into())
 }
 
-fn section(title: &'static str) -> gpui::Div {
-    div().flex().flex_col().gap(px(10.0)).px(px(16.0)).py(px(14.0)).border_b_1().border_color(t::border()).child(
-        div()
-            .text_size(px(10.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(t::text_faint())
-            .child(title.to_uppercase()),
-    )
+/// Contents of a sidebar section (wrapped by `FrontierApp::section`).
+fn section_body() -> gpui::Div {
+    div().flex().flex_col().gap(px(10.0))
 }
+
+/// Sidebar sections, in order, for solo mode (⌥-click a header).
+const SECTIONS: [&str; 7] = ["Roll", "Film", "Light", "Color", "Curve", "Profiles", "Export"];
 
 fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, active: bool) -> gpui::Stateful<gpui::Div> {
     div()
@@ -1265,6 +1350,42 @@ impl FrontierApp {
                     .child(*text)
                     .on_click(cx.listener(move |this, _, _, cx| on_pick(this, v, cx)))
             }))
+    }
+
+    /// A collapsible sidebar section. Click the header to fold it;
+    /// ⌥/Alt-click keeps only this one open (like Lightroom's solo mode).
+    fn section(&self, title: &'static str, body: impl IntoElement, cx: &mut Context<Self>) -> gpui::Div {
+        let open = !self.collapsed.contains(title);
+        div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(t::border())
+            .child(
+                div()
+                    .id(SharedString::from(format!("section-{title}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(38.0))
+                    .px(px(16.0))
+                    .cursor_pointer()
+                    .text_color(t::text_faint())
+                    .hover(|s| s.text_color(t::text_muted()))
+                    .child(div().text_size(px(10.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(title.to_uppercase()))
+                    .child(div().text_size(px(9.0)).child(if open { "\u{25BC}" } else { "\u{25C0}" }))
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        if ev.modifiers().alt {
+                            let solo = SECTIONS.iter().all(|s| *s == title || this.collapsed.contains(s)) && !this.collapsed.contains(title);
+                            this.collapsed = if solo { HashSet::new() } else { SECTIONS.iter().copied().filter(|s| *s != title).collect() };
+                        } else if !this.collapsed.remove(title) {
+                            this.collapsed.insert(title);
+                        }
+                        save_collapsed(&this.collapsed);
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| d.child(div().px(px(16.0)).pb(px(16.0)).child(body)))
     }
 
     fn slider(&self, id: SliderId, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1513,6 +1634,8 @@ impl FrontierApp {
         // While straightening, the thirds become a dashed 3×3 grid to align to.
         let rotating = tool == Tool::Crop && (self.leveling || matches!(self.drag, Some(Drag::Slider(SliderId::Angle))));
         let horizon = self.horizon;
+        let bottom_bars = !empty;
+        let bottom_space = if tool == Tool::Crop { CROP_BARS_SPACE } else { TOOLBAR_SPACE };
 
         div()
             .id("viewer")
@@ -1521,7 +1644,7 @@ impl FrontierApp {
             .overflow_hidden()
             .bg(t::viewer_bg())
             .when(tool == Tool::PickBase || tool == Tool::PickNeutral || self.leveling, |d| d.cursor(CursorStyle::Crosshair))
-            .when(tool == Tool::None && zoom > 1.0, |d| d.cursor(CursorStyle::OpenHand))
+            .when(tool == Tool::None && !empty, |d| d.cursor(if matches!(self.drag, Some(Drag::Pan { .. })) { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.viewer_mouse_down(ev, window, cx)))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| this.on_scroll(ev, cx)))
             .child(
@@ -1535,13 +1658,16 @@ impl FrontierApp {
                         };
                         let isz = img.size(0);
                         let (iw, ih) = (isz.width.0 as f32, isz.height.0 as f32);
-                        let pad = 28.0;
+                        let (pad, pad_bottom) = (28.0, if bottom_bars { bottom_space } else { 28.0 });
                         let aw = (f(bounds.size.width) - 2.0 * pad).max(10.0);
-                        let ah = (f(bounds.size.height) - 2.0 * pad).max(10.0);
-                        let scale = (aw / iw).min(ah / ih) * zoom;
+                        let ah = (f(bounds.size.height) - pad - pad_bottom).max(10.0);
+                        let fit = (aw / iw).min(ah / ih);
+                        let center = point(bounds.origin.x + bounds.size.width / 2.0, bounds.origin.y + px(pad + ah / 2.0));
+                        layout.borrow_mut().fit = Some((center, (iw * fit, ih * fit)));
+                        let scale = fit * zoom;
                         let (w, h) = (iw * scale, ih * scale);
-                        let cxp = f(bounds.origin.x) + f(bounds.size.width) / 2.0 + pan.0;
-                        let cyp = f(bounds.origin.y) + f(bounds.size.height) / 2.0 + pan.1;
+                        let cxp = f(center.x) + pan.0;
+                        let cyp = f(center.y) + pan.1;
                         let rect = Bounds::new(point(px(cxp - w / 2.0), px(cyp - h / 2.0)), size(px(w), px(h)));
                         layout.borrow_mut().image_rect = Some(rect);
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1825,7 +1951,7 @@ impl FrontierApp {
         let has = !self.frames.is_empty();
         let batch = self.targets().len();
 
-        let film = section("Film")
+        let film = section_body()
             .child(self.segmented(
                 "film",
                 &FilmType::ALL.map(|f| (f, f.label())),
@@ -1888,16 +2014,16 @@ impl FrontierApp {
                     .child(div().flex_1().child(self.slider(SliderId::ClipWhite, look.clip_white, cx))),
             );
 
-        let mut light = section("Light");
+        let mut light = section_body();
         for id in SliderId::LIGHT {
             light = light.child(self.slider(id, id.get(&look), cx));
         }
-        let mut color = section("Color");
+        let mut color = section_body();
         for id in SliderId::COLOR {
             color = color.child(self.slider(id, id.get(&look), cx));
         }
 
-        let curve = section("Curve")
+        let curve = section_body()
             .child(
                 div()
                     .flex()
@@ -1922,7 +2048,7 @@ impl FrontierApp {
             .child(div().text_size(px(10.5)).text_color(t::text_faint()).child("Click to add · drag to move · double-click to remove"));
 
         // Profiles
-        let mut profiles = section("Profiles");
+        let mut profiles = section_body();
         let mut list = div().flex().flex_col().gap(px(1.0));
         for (i, p) in self.builtin.iter().enumerate() {
             let look = p.look.clone();
@@ -2003,7 +2129,7 @@ impl FrontierApp {
             )
         };
 
-        let export = section("Export")
+        let export = section_body()
             .child(self.segmented(
                 "fmt",
                 &[(ExportKind::Jpeg, "JPEG"), (ExportKind::Tiff8, "TIFF 8"), (ExportKind::Tiff16, "TIFF 16")],
@@ -2039,20 +2165,15 @@ impl FrontierApp {
                 )))
             });
 
-        div()
-            .id("sidebar")
-            .w(px(312.0))
-            .h_full()
-            .flex_none()
-            .bg(t::panel())
-            .border_l_1()
-            .border_color(t::border())
+        let scroll = div()
+            .id("sidebar-scroll")
+            .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
-            .child(div().px(px(16.0)).pt(px(14.0)).pb(px(4.0)).child(self.histogram_view()))
             .when(!has, |d| d.opacity(0.45))
             .when(batch > 1, |d| {
                 d.child(
-                    div().px(px(16.0)).pt(px(8.0)).child(
+                    div().px(px(16.0)).pt(px(10.0)).pb(px(4.0)).child(
                         div()
                             .flex()
                             .items_center()
@@ -2088,14 +2209,39 @@ impl FrontierApp {
                     ),
                 )
             })
-            .when_some(self.roll_panel(cx), |d, panel| d.child(panel))
-            .child(film)
-            .child(light)
-            .child(color)
-            .child(curve)
-            .child(profiles)
-            .child(export)
-            .child(div().h(px(24.0)))
+            .when_some(self.roll_panel(cx), |d, panel| d.child(self.section("Roll", panel, cx)))
+            .child(self.section("Film", film, cx))
+            .child(self.section("Light", light, cx))
+            .child(self.section("Color", color, cx))
+            .child(self.section("Curve", curve, cx))
+            .child(self.section("Profiles", profiles, cx))
+            .child(self.section("Export", export, cx))
+            .child(div().h(px(24.0)));
+
+        // The histogram stays pinned above the scrolling adjustments, so it
+        // is always in view while values change.
+        div()
+            .id("sidebar")
+            .w(px(312.0))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(t::panel())
+            .border_l_1()
+            .border_color(t::border())
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(t::border())
+                    .when(!has, |d| d.opacity(0.45))
+                    .child(self.histogram_view()),
+            )
+            .child(scroll)
     }
 
     fn topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

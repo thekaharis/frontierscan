@@ -57,7 +57,11 @@ The preview works on a 2400 px proxy that is decoded once per frame. Exports re-
 - **Session-wide:** *Sync all*, copy/paste settings, *Export all*.
 - **Catalogues (`.fscat`):** ⌘S saves the session (every photo's settings, the rolls with their film metadata, and the strip order) as a small JSON file. It holds no image data. Images are stored as paths relative to one root folder, which is the deepest folder that contains all of them. Opening a catalogue (⌘O, Finder, or drag & drop) replaces the current session. If the images aren't at the saved location, the app explains which are missing and offers *Locate Folder…*. The folder you pick must contain every referenced file under the same name and subfolder. Picking the folder it was moved *into* also works. If only some photos are missing, *Open Without Them* is offered too. After relocating, ⌘S stores the new location.
 
-Double-click a slider to reset it. Pinch on the trackpad or Cmd-scroll to zoom toward the cursor. Double-click the image to toggle 250% zoom; drag to pan.
+Double-click a slider to reset it. Pinch on the trackpad, Cmd/Ctrl-scroll or use the mouse wheel to zoom toward the cursor, from 20% up to 800%; the viewer is an open canvas, so drag or two-finger scroll to move the image anywhere. At 100% the whole image fits above the floating toolbars. Double-click the image to toggle between Fit and 250%.
+
+The histogram stays pinned at the top of the sidebar while the adjustments scroll beneath it. Click a section header (Roll, Film, Light, Color, Curve, Profiles, Export) to fold it; Alt/⌥-click to keep only that section open. Folded sections are remembered between launches.
+
+Roll text fields work like normal text boxes: click to place the caret, drag or Shift-click to select, double-click for a word, triple-click for everything, with copy, cut and paste.
 
 | key | action |
 |---|---|
