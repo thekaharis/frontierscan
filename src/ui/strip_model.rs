@@ -248,6 +248,19 @@ impl Strip {
         self.rolls.retain(|r| r.id != rid);
     }
 
+    /// Would dropping this drag at `target` leave everything where it was?
+    /// (`frames`/`origin` for a frame drag, `roll` for a folder drag.) Such a
+    /// drag is really a click that moved a pixel or two.
+    pub fn drop_lands_on_itself(&self, frames: &[FrameId], origin: Option<FrameId>, roll: Option<RollId>, target: Option<DropTarget>) -> bool {
+        match (target, roll) {
+            (None, _) => true,
+            (Some(DropTarget::Frame { id, .. }), None) => frames.contains(&id) || origin == Some(id),
+            (Some(DropTarget::Frame { id, .. }), Some(r)) => self.roll_of(id) == Some(r),
+            (Some(DropTarget::RollEdge { id, .. } | DropTarget::IntoRoll(id)), Some(r)) => id == r,
+            _ => false,
+        }
+    }
+
     /// Group frames into a new roll placed where the first of them sits.
     pub fn group(&mut self, ids: &[FrameId], name: &str) -> RollId {
         let order = self.order();
@@ -323,6 +336,22 @@ mod tests {
         s.move_roll(a, DropTarget::End);
         assert_eq!(s.items.last(), Some(&StripItem::Roll(a)));
         assert_eq!(s.unique_roll_name("Roll", Some(a)), "Roll");
+    }
+
+    #[test]
+    fn jittery_clicks_are_recognised() {
+        let (mut s, f) = strip_with(4);
+        let r = s.group(&[f[1], f[2]], "R");
+        // whole roll selected, then a shaky click on one of its photos
+        assert!(s.drop_lands_on_itself(&[f[1], f[2]], Some(f[2]), None, Some(DropTarget::Frame { id: f[2], after: true })));
+        assert!(s.drop_lands_on_itself(&[f[0]], Some(f[0]), None, None));
+        // a real move is not a click
+        assert!(!s.drop_lands_on_itself(&[f[0]], Some(f[0]), None, Some(DropTarget::Frame { id: f[3], after: false })));
+        assert!(!s.drop_lands_on_itself(&[f[0]], Some(f[0]), None, Some(DropTarget::IntoRoll(r))));
+        // folder card: onto itself or one of its own photos
+        assert!(s.drop_lands_on_itself(&[], None, Some(r), Some(DropTarget::RollEdge { id: r, after: false })));
+        assert!(s.drop_lands_on_itself(&[], None, Some(r), Some(DropTarget::Frame { id: f[1], after: true })));
+        assert!(!s.drop_lands_on_itself(&[], None, Some(r), Some(DropTarget::Frame { id: f[3], after: true })));
     }
 
     #[test]

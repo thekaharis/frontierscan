@@ -13,6 +13,8 @@ pub use crate::ui::strip_model::*;
 pub struct StripDrag {
     pub frames: Vec<FrameId>,
     pub roll: Option<RollId>,
+    /// The thumbnail the drag started on (for frame drags).
+    pub origin: Option<FrameId>,
     pub label: String,
 }
 
@@ -124,10 +126,22 @@ impl FrontierApp {
 
 
 
-    pub(super) fn perform_drop(&mut self, drag: &StripDrag, cx: &mut Context<Self>) {
-        // No hovered target means the drag never left its origin (e.g. a
-        // click that jittered past GPUI's 2 px drag threshold): do nothing.
-        let Some(target) = self.drop_target.take() else { return };
+    pub(super) fn perform_drop(&mut self, drag: &StripDrag, mods: gpui::Modifiers, cx: &mut Context<Self>) {
+        let target = self.drop_target.take();
+        // GPUI starts a drag after only 2 px of movement, so a slightly shaky
+        // click arrives here as a drag that ends where it began — and the
+        // click itself never fires. Treat it as the click it was meant to be;
+        // otherwise the previous selection (e.g. a whole roll) would stay
+        // active and the next edit or rotation would hit every photo in it.
+        if self.model.drop_lands_on_itself(&drag.frames, drag.origin, drag.roll, target) {
+            match (drag.roll, drag.origin) {
+                (Some(r), _) => self.click_roll(r, cx),
+                (None, Some(id)) => self.click_thumb(id, mods, cx),
+                _ => {}
+            }
+            return;
+        }
+        let Some(target) = target else { return };
         if let Some(rid) = drag.roll {
             self.model.move_roll(rid, target);
         } else {
@@ -621,7 +635,7 @@ impl FrontierApp {
         } else {
             format!("{} photos", frames.len())
         };
-        StripDrag { frames, roll: None, label }
+        StripDrag { frames, roll: None, origin: Some(id), label }
     }
 
     fn drag_preview_ctor(&self, cx: &mut Context<Self>) -> impl Fn(&StripDrag, Point<Pixels>, &mut Window, &mut App) -> Entity<DragPreview> + 'static {
@@ -737,7 +751,7 @@ impl FrontierApp {
         let after_edge = hint == Some(DropTarget::RollEdge { id: rid, after: true });
         let film = r.film_line();
         let ctor = self.drag_preview_ctor(cx);
-        let payload = StripDrag { frames: Vec::new(), roll: Some(rid), label: r.name.clone() };
+        let payload = StripDrag { frames: Vec::new(), roll: Some(rid), origin: None, label: r.name.clone() };
         let count = r.frames.len();
         let iso = r.iso.trim().to_string();
         let push = r.push;
@@ -888,7 +902,7 @@ impl FrontierApp {
             .bg(t::panel())
             .border_t_1()
             .border_color(t::border())
-            .on_drop(cx.listener(|this, d: &StripDrag, _, cx| this.perform_drop(d, cx)))
+            .on_drop(cx.listener(|this, d: &StripDrag, window, cx| this.perform_drop(d, window.modifiers(), cx)))
             .child(
                 // strip actions
                 div()
@@ -991,6 +1005,7 @@ impl FrontierApp {
         let rf3 = roll_frames.clone();
         let rf4 = roll_frames.clone();
         let rname = r.name.clone();
+        let whole_roll_selected = !r.frames.is_empty() && r.frames.iter().all(|f| self.selected.contains(f));
         Some(
             section("Roll")
                 .child(
@@ -1029,8 +1044,14 @@ impl FrontierApp {
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
-                        .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
+                        // Roll-wide rotation only while the whole roll is the
+                        // selection; with single photos selected, the toolbar
+                        // rotates just those (these used to rotate the whole
+                        // roll whenever a photo inside it was shown).
+                        .when(whole_roll_selected, |d| {
+                            d.child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
+                                .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
+                        })
                         .child(button("roll-export", "Export…", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.export_roll(rid, cx)))),
                 )
                 .child(
