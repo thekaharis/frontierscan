@@ -53,3 +53,20 @@ pub fn black_a(a: f32) -> Hsla {
     c.a = a;
     c
 }
+
+// ───────────────────────────── platform ─────────────────────────────
+
+/// UI typeface.
+pub const FONT: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else if cfg!(target_os = "windows") {
+    "Segoe UI"
+} else {
+    "Noto Sans"
+};
+
+/// The shortcut modifier as written in UI text ("⌘S" / "Ctrl+S").
+pub const MOD: &str = if cfg!(target_os = "macos") { "\u{2318}" } else { "Ctrl+" };
+
+/// Left inset of the top bar: room for the macOS traffic lights.
+pub const TOPBAR_INSET: f32 = if cfg!(target_os = "macos") { 84.0 } else { 12.0 };

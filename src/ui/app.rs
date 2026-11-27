@@ -1027,7 +1027,7 @@ impl FrontierApp {
             cx.stop_propagation();
             return;
         }
-        if k.modifiers.platform && k.key == "a" {
+        if k.modifiers.secondary() && k.key == "a" {
             self.select_all(cx);
             return;
         }
@@ -1918,7 +1918,7 @@ impl FrontierApp {
             .child(div().h(px(24.0)))
     }
 
-    fn topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self
             .frame()
             .map(|f| {
@@ -1937,7 +1937,7 @@ impl FrontierApp {
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(84.0))
+            .pl(px(t::TOPBAR_INSET))
             .pr(px(10.0))
             .gap(px(8.0))
             .bg(t::panel())
@@ -1973,13 +1973,7 @@ impl FrontierApp {
                     .child(title)
                     // Only the empty title area moves the window, so buttons
                     // keep receiving their clicks.
-                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                        if ev.click_count >= 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                    }),
+                    .map(drag_area),
             )
             .child(button("open", "Open", false).on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))))
             .when(!self.frames.is_empty(), |d| {
@@ -1990,7 +1984,59 @@ impl FrontierApp {
             })
             .child(button("undo", "Undo", false).on_click(cx.listener(|this, _, _, cx| this.undo(cx))))
             .child(primary_button("export-top", "Export").on_click(cx.listener(|this, _, _, cx| this.export_current(cx))))
+            .when(cfg!(target_os = "windows"), |d| d.child(caption_buttons(window)))
     }
+}
+
+/// Make the title area move the window (and maximize on double-click).
+#[cfg(target_os = "macos")]
+fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    d.on_mouse_down(MouseButton::Left, |ev, window, _| {
+        if ev.click_count >= 2 {
+            window.titlebar_double_click();
+        } else {
+            window.start_window_move();
+        }
+    })
+}
+
+/// On Windows the OS handles the caption itself (dragging, double-click,
+/// Aero Snap) once the area is marked as such.
+#[cfg(not(target_os = "macos"))]
+fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    d.window_control_area(gpui::WindowControlArea::Drag)
+}
+
+/// Minimize / maximize / close for the custom Windows title bar. The areas
+/// are reported to Windows as caption buttons, so clicks, hover and the
+/// Windows 11 snap-layout flyout behave natively.
+fn caption_buttons(window: &Window) -> impl IntoElement {
+    use gpui::WindowControlArea as A;
+    // Segoe MDL2 Assets (Windows 10 and 11) glyphs.
+    let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
+    let btn = |id: &'static str, glyph: &'static str, area: A, close: bool| {
+        div()
+            .id(id)
+            .w(px(46.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Segoe MDL2 Assets")
+            .text_size(px(10.0))
+            .text_color(t::text_muted())
+            .hover(move |s| if close { s.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()) } else { s.bg(t::hover()) })
+            .window_control_area(area)
+            .child(glyph)
+    };
+    div()
+        .flex()
+        .h_full()
+        .ml(px(4.0))
+        .mr(px(-10.0))
+        .child(btn("win-min", "\u{E921}", A::Min, false))
+        .child(btn("win-max", max_glyph, A::Max, false))
+        .child(btn("win-close", "\u{E8BB}", A::Close, true))
 }
 
 impl Render for FrontierApp {
@@ -2015,7 +2061,7 @@ impl Render for FrontierApp {
             .flex_col()
             .bg(t::bg())
             .text_color(t::text())
-            .font_family(".SystemUIFont")
+            .font_family(t::FONT)
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.prompt_open(cx)))
             .on_action(cx.listener(|this, _: &Export, _, cx| this.export_current(cx)))
@@ -2082,7 +2128,7 @@ impl Render for FrontierApp {
                 .absolute()
                 .size_0(),
             )
-            .child(self.topbar(cx))
+            .child(self.topbar(window, cx))
             .child(
                 div()
                     .flex_1()

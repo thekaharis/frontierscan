@@ -215,7 +215,7 @@ impl FrontierApp {
             if let (Some(a), Some(b)) = (a, b) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 let range: Vec<FrameId> = vis[lo..=hi].to_vec();
-                if mods.platform {
+                if mods.secondary() {
                     for f in range {
                         if !self.selected.contains(&f) {
                             self.selected.push(f);

@@ -47,7 +47,7 @@ impl FrontierApp {
         self.catalog_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string())
     }
 
-    /// ⌘S: write to the current catalogue file, or ask where on first save.
+    /// ⌘S / Ctrl+S: write to the current catalogue file, or ask where on first save.
     pub(super) fn save_catalogue(&mut self, save_as: bool, cx: &mut Context<Self>) {
         let cat = match self.to_catalogue() {
             Ok(c) => c,
@@ -167,7 +167,7 @@ impl FrontierApp {
         }
         let name = self.catalogue_name().unwrap_or_default();
         self.set_status(match (relocated, skipped) {
-            (true, _) => format!("{name}: images found in {} — press ⌘S to remember the new folder", root.display()),
+            (true, _) => format!("{name}: images found in {} — press {}S to remember the new folder", root.display(), t::MOD),
             (false, 0) => format!("Opened {name}"),
             (false, n) => format!("Opened {name} · {n} missing photos skipped"),
         });
