@@ -125,3 +125,43 @@ fn default_look_is_warm_for_colour_and_neutral_for_bw() {
     let (r, g, b) = mid(&LookParams { film: FilmType::BwNegative, ..LookParams::default() });
     assert!((r - b).abs() < 200 && (r - g).abs() < 200, "B&W must stay neutral");
 }
+
+/// Camera-scan layout: a wide opaque holder around the frame (here 15% on
+/// one side), a thin clear rebate, then the picture. Auto-crop must land on
+/// the picture even though the holder covers a large part of the scan.
+#[test]
+fn autocrop_finds_frame_inside_wide_holder() {
+    use frontierscan::engine::{decode::LinearImage, params::LookParams, pipeline::detect_frame};
+    let (w, h) = (1200usize, 800usize);
+    let (fx0, fy0, fx1, fy1) = (190usize, 100usize, 1150usize, 710usize); // picture
+    let reb = 14;
+    let base = [52000u16, 30000, 16000]; // orange film base (thinnest)
+    let mut data = vec![0u16; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x >= fx0 && x < fx1 && y >= fy0 && y < fy1;
+            let in_film = x + reb >= fx0 && x < fx1 + reb && y + reb >= fy0 && y < fy1 + reb;
+            let px = if inside {
+                // a textured negative: densities between base+0.3 and base+1.8
+                let t = ((x * 7 + y * 13) % 97) as f32 / 97.0 * 0.5 + (x as f32 / w as f32) * 0.5;
+                let d = 0.3 + 1.5 * t;
+                base.map(|b| (b as f32 * 10f32.powf(-d)) as u16)
+            } else if in_film {
+                base
+            } else {
+                base.map(|b| (b as f32 * 0.01) as u16 + 80) // opaque holder
+            };
+            data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&px);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let c = detect_frame(&img, &LookParams::default());
+    let near = |found: f32, truth: f32, inward: f32| {
+        let d = (found - truth) * inward; // >0 means inside the picture
+        (-0.002..0.02).contains(&d)
+    };
+    assert!(near(c.x0, fx0 as f32 / w as f32, 1.0), "left {c:?}");
+    assert!(near(c.x1, fx1 as f32 / w as f32, -1.0), "right {c:?}");
+    assert!(near(c.y0, fy0 as f32 / h as f32, 1.0), "top {c:?}");
+    assert!(near(c.y1, fy1 as f32 / h as f32, -1.0), "bottom {c:?}");
+}

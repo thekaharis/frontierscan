@@ -1605,8 +1605,7 @@ impl FrontierApp {
                     .child(tb("t-crop", "Crop", tool == Tool::Crop).on_click(cx.listener(|this, _, _, cx| this.set_tool(Tool::Crop, cx))))
                     .child(tb("t-autocrop", "Auto", false).on_click(cx.listener(|this, _, _, cx| {
                         let Some(fr) = this.frame() else { return };
-                        let a = engine::analysis_for(&fr.proxy, &EditParams { crop: CropRect::default(), ..fr.params.clone() });
-                        let c = pipeline::detect_frame(&fr.proxy, &a);
+                        let c = pipeline::detect_frame(&fr.proxy, &fr.params.look);
                         this.edit(cx, |p| p.crop = c);
                     })))
                     .child(tb("t-rotl", "↺", false).on_click(cx.listener(|this, _, _, cx| this.rotate(-1, cx))))
@@ -2054,7 +2053,6 @@ impl Render for FrontierApp {
         let weak2 = weak.clone();
         div()
             .id("root")
-            .track_focus(&self.focus)
             .key_context("FrontierScan")
             .size_full()
             .flex()
@@ -2106,6 +2104,12 @@ impl Render for FrontierApp {
             .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
             .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.open_paths(paths.paths().to_vec(), cx)))
+            // Keyboard focus lives on an invisible zero-size child: key events
+            // and actions still bubble to this root (its ancestor), but GPUI's
+            // click-to-focus handler never fires. On the root it would mark
+            // every mouse-down as handled, and on Windows that swallows clicks
+            // on the caption buttons, the drag area and the resize borders.
+            .child(div().absolute().size_0().track_focus(&self.focus))
             // Window-level drag tracking (works even when the cursor leaves the control).
             .child(
                 canvas(

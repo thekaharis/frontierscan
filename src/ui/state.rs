@@ -76,7 +76,7 @@ impl Frame {
         }
         f.update_analysis();
         // Trim rebate & holder automatically on import.
-        let crop = engine::pipeline::detect_frame(&f.proxy, &f.analysis);
+        let crop = engine::pipeline::detect_frame(&f.proxy, &f.params.look);
         if !crop.is_full() {
             f.params.crop = crop;
             f.update_analysis();

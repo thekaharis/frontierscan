@@ -537,9 +537,17 @@ pub fn sample_linear(img: &LinearImage, nx: f32, ny: f32, radius: u32) -> [f32; 
 }
 
 /// Detect the exposed frame inside a scan that includes film rebate and/or
-/// scanner holder. Rows/columns dominated by base-like (unexposed, thinnest)
-/// or opaque (holder) density are trimmed from each edge.
-pub fn detect_frame(img: &LinearImage, analysis: &Analysis) -> CropRect {
+/// a holder / mask around it (flatbed holders, camera-scanning masks).
+///
+/// The reference densities come from the *centre* of the scan, which is
+/// almost always picture: measured over the whole scan, a large holder would
+/// itself become the "densest highlight" and stop being recognised as border.
+/// Pixels much denser than the picture (opaque holder, its soft edge) or
+/// thinner than its shadows (clear rebate, light leaks) count as border, and
+/// rows/columns dominated by border are trimmed from each edge.
+pub fn detect_frame(img: &LinearImage, look: &LookParams) -> CropRect {
+    let centre = CropRect { x0: 0.25, y0: 0.25, x1: 0.75, y1: 0.75 };
+    let analysis = analyze(img, &centre, look, None);
     let dt = density_table();
     let (w, h) = (img.width as usize, img.height as usize);
     let lo_sum: f32 = analysis.lo.iter().sum();
@@ -554,7 +562,7 @@ pub fn detect_frame(img: &LinearImage, analysis: &Analysis) -> CropRect {
         .map(|y| {
             let r = &img.data[y * w * 3..(y + 1) * w * 3];
             let n = r.chunks_exact(3).step_by(2).filter(|p| is_border(p)).count();
-            n as f32 / (w as f32 / 2.0)
+            n as f32 / (w as f32 / 2.0).max(1.0)
         })
         .collect();
     let col_frac: Vec<f32> = (0..w)
@@ -569,13 +577,14 @@ pub fn detect_frame(img: &LinearImage, analysis: &Analysis) -> CropRect {
                 }
                 t += 1;
             }
-            n as f32 / t as f32
+            n as f32 / t.max(1) as f32
         })
         .collect();
-    // Walk inwards while the line is mostly border, allowing at most 18%.
+    // Walk inwards while the line is mostly border. Camera scans can have a
+    // wide surround, so up to 35% per side may go (the centre is never cut).
     let trim = |f: &[f32], rev: bool| -> usize {
         let len = f.len();
-        let max = (len as f32 * 0.18) as usize;
+        let max = (len as f32 * 0.35) as usize;
         let mut last = 0;
         for i in 0..max {
             let v = if rev { f[len - 1 - i] } else { f[i] };
