@@ -390,6 +390,8 @@ impl FrontierApp {
             fr.redo.clear();
             let p = &mut fr.params;
             p.flip = !p.flip;
+            // mirroring turns a clockwise straighten into a counter-clockwise one
+            p.angle = -p.angle;
             let c = p.crop;
             p.crop = CropRect { x0: 1.0 - c.x1, x1: 1.0 - c.x0, ..c };
             if Some(id) != cur {

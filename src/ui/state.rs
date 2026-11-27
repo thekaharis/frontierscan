@@ -37,7 +37,7 @@ pub struct Frame {
     /// Proxy/thumbnail with the current rotation & flip applied.
     pub proxy: Arc<LinearImage>,
     pub thumb_src: Arc<LinearImage>,
-    oriented_for: (u8, bool),
+    oriented_for: (u8, bool, u32),
     pub params: EditParams,
     pub analysis: Analysis,
     analysis_key: Option<String>,
@@ -60,7 +60,7 @@ impl Frame {
             thumb_src: base_thumb.clone(),
             base_proxy,
             base_thumb,
-            oriented_for: (0, false),
+            oriented_for: (0, false, 0f32.to_bits()),
             params: EditParams { look, ..Default::default() },
             analysis: Analysis::default(),
             analysis_key: None,
@@ -94,10 +94,11 @@ impl Frame {
     }
 
     pub fn ensure_oriented(&mut self) {
-        let key = (self.params.rotation % 4, self.params.flip);
+        let angle = self.params.angle;
+        let key = (self.params.rotation % 4, self.params.flip, angle.to_bits());
         if key != self.oriented_for {
-            self.proxy = Arc::new(engine::orient(&self.base_proxy, key.0, key.1));
-            self.thumb_src = Arc::new(engine::orient(&self.base_thumb, key.0, key.1));
+            self.proxy = Arc::new(engine::geometry(&self.base_proxy, key.0, key.1, angle));
+            self.thumb_src = Arc::new(engine::geometry(&self.base_thumb, key.0, key.1, angle));
             self.oriented_for = key;
         }
     }
@@ -107,8 +108,8 @@ impl Frame {
         self.ensure_oriented();
         let p = &self.params;
         let key = format!(
-            "{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}",
-            p.look.film, p.crop, p.look.clip_black, p.look.clip_white, p.film_base, p.locked_analysis, p.rotation, p.flip
+            "{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}",
+            p.look.film, p.crop, p.look.clip_black, p.look.clip_white, p.film_base, p.locked_analysis, p.rotation, p.flip, p.angle
         );
         if self.analysis_key.as_deref() != Some(key.as_str()) {
             self.analysis = engine::analysis_for(&self.proxy, &self.params);

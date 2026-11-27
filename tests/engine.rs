@@ -165,3 +165,47 @@ fn autocrop_finds_frame_inside_wide_holder() {
     assert!(near(c.y0, fy0 as f32 / h as f32, 1.0), "top {c:?}");
     assert!(near(c.y1, fy1 as f32 / h as f32, -1.0), "bottom {c:?}");
 }
+
+/// A line tilted 5° clockwise on screen (descending to the right) becomes
+/// level when straightened by −5° — the correction "Level horizon" applies.
+#[test]
+fn straighten_levels_a_tilted_line() {
+    let (w, h) = (600usize, 400usize);
+    let tilt = 5f32.to_radians().tan();
+    let mut data = vec![60000u16; w * h * 3];
+    for x in 0..w {
+        let y = (h as f32 / 2.0 + (x as f32 - w as f32 / 2.0) * tilt).round() as usize;
+        for dy in 0..3 {
+            let i = ((y + dy - 1) * w + x) * 3;
+            data[i..i + 3].copy_from_slice(&[1000; 3]);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let line_row = |img: &LinearImage, x: usize| (0..h).min_by_key(|&y| img.data[(y * w + x) * 3]).unwrap() as i32;
+    assert!(line_row(&img, 450) - line_row(&img, 150) > 20, "test line should be tilted");
+    let level = engine::straighten(&img, -5.0);
+    assert!((line_row(&level, 450) - line_row(&level, 150)).abs() <= 1, "line not level after straightening");
+}
+
+/// The fitted crop lies inside the rotated picture, keeps its aspect ratio,
+/// and returns to the original crop at 0°.
+#[test]
+fn fit_crop_stays_inside_rotated_picture() {
+    let (w, h) = (3000u32, 2000u32);
+    for deg in [-30.0f32, -7.5, 2.0, 12.0, 45.0] {
+        let c = engine::fit_crop(CropRect::default(), deg, w, h);
+        let (s, co) = deg.to_radians().sin_cos();
+        for (nx, ny) in [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)] {
+            let (qx, qy) = ((nx - 0.5) * w as f32, (ny - 0.5) * h as f32);
+            let (sx, sy) = (co * qx + s * qy, -s * qx + co * qy);
+            assert!(sx.abs() <= w as f32 / 2.0 && sy.abs() <= h as f32 / 2.0, "corner outside at {deg}°: {c:?}");
+        }
+        let aspect = (c.x1 - c.x0) * w as f32 / ((c.y1 - c.y0) * h as f32);
+        assert!((aspect - 1.5).abs() < 0.01, "aspect changed at {deg}°");
+        // and it's the largest such crop (within 1%)
+        let grown = CropRect { x0: c.x0 - 0.005, y0: c.y0 - 0.005, x1: c.x1 + 0.005, y1: c.y1 + 0.005 };
+        assert_ne!(engine::fit_crop(grown, deg, w, h), grown);
+    }
+    let off = CropRect { x0: 0.6, y0: 0.1, x1: 0.95, y1: 0.4 };
+    assert_eq!(engine::fit_crop(off, 0.0, w, h), off);
+}

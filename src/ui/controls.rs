@@ -20,6 +20,8 @@ pub enum SliderId {
     ClipBlack,
     ClipWhite,
     JpegQuality,
+    /// Fine straighten (lives on `EditParams`, handled by the app).
+    Angle,
 }
 
 pub struct SliderSpec {
@@ -87,6 +89,15 @@ impl SliderId {
                 bipolar: false,
                 gradient: None,
             },
+            SliderId::Angle => SliderSpec {
+                label: "Straighten",
+                min: -45.0,
+                max: 45.0,
+                default: 0.0,
+                step: 0.05,
+                bipolar: true,
+                gradient: None,
+            },
             SliderId::JpegQuality => SliderSpec {
                 label: "JPEG quality",
                 min: 50.0,
@@ -124,7 +135,7 @@ impl SliderId {
             SliderId::AutoColor => l.auto_color,
             SliderId::ClipBlack => l.clip_black,
             SliderId::ClipWhite => l.clip_white,
-            SliderId::JpegQuality => 0.0,
+            SliderId::JpegQuality | SliderId::Angle => 0.0,
         }
     }
 
@@ -146,7 +157,7 @@ impl SliderId {
             SliderId::AutoColor => l.auto_color = v,
             SliderId::ClipBlack => l.clip_black = v,
             SliderId::ClipWhite => l.clip_white = v,
-            SliderId::JpegQuality => {}
+            SliderId::JpegQuality | SliderId::Angle => {}
         }
     }
 
@@ -154,6 +165,13 @@ impl SliderId {
         match self {
             SliderId::Exposure => format!("{:+.2}", v),
             SliderId::ClipBlack | SliderId::ClipWhite => format!("{:.2}", v),
+            SliderId::Angle => {
+                if v.abs() < 0.005 {
+                    "0°".into()
+                } else {
+                    format!("{:+.2}°", v)
+                }
+            }
             SliderId::AutoColor | SliderId::JpegQuality => format!("{:.0}", v),
             _ => {
                 if v.round() == 0.0 {

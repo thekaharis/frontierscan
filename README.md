@@ -47,6 +47,7 @@ The preview works on a 2400 px proxy that is decoded once per frame. Exports re-
 - **Color:** Temperature, Tint, Hue, Saturation.
 - **Curve:** RGB plus per-channel. Click to add a point, drag to move it, double-click or right-click to remove it.
 - **Profiles:** 18 built-in looks (neutral, warm, soft/faded, crisp/vivid, cinematic, four B&W), plus your own. *Save current…* stores the look as JSON in `~/Library/Application Support/FrontierScan/profiles`.
+- **Crop & straighten:** with the crop tool active, a floating bar offers a *Straighten* slider (±45° in 0.05° steps) and *Level horizon*. With Level horizon on, draw a line along the horizon or a vertical edge, and the photo rotates so that line becomes exactly level or plumb. While straightening, the thirds turn into a dashed 3×3 grid. The crop is always kept inside the rotated picture (same aspect ratio, as large as fits); scrubbing the slider back towards 0° restores it. *0°* resets the angle.
 - **Viewer toolbar:** Before (the raw negative), Crop with handles and rule of thirds, Auto crop, rotate, flip, *Film base* picker, *Neutral* white-balance picker, Fit/zoom.
 - **Filmstrip and rolls:**
   - Drag photos to reorder them. Drag them into or out of roll folders, or drag a folder to move the whole roll.
@@ -66,6 +67,7 @@ Double-click a slider to reset it. Pinch on the trackpad or Cmd-scroll to zoom t
 | ⇧⌘C / ⇧⌘V / ⇧⌘S | copy / paste / sync settings |
 | `\` | before / after |
 | C, B, W | crop, film-base picker, neutral picker |
+| L | level horizon (draw a line), Esc cancels |
 | ← → | previous / next frame |
 | ⌘[ ⌘] | rotate |
 | ⌘= ⌘- ⌘0 | zoom in / out / fit |

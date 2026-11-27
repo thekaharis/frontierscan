@@ -84,6 +84,8 @@ enum Drag {
     CurvePoint(usize),
     Pan { start: Point<Pixels>, pan: (f32, f32) },
     Crop { handle: CropHandle, start: (f32, f32), orig: CropRect },
+    /// Drawing a horizon line (normalised image coordinates).
+    Horizon { start: (f32, f32) },
 }
 
 /// Element geometry captured during paint, used to map mouse positions.
@@ -139,6 +141,13 @@ pub struct FrontierApp {
     look_for_new: LookParams,
     last_mouse: Point<Pixels>,
     window: Option<gpui::AnyWindowHandle>,
+    /// Crop tool sub-mode: the next drag draws a horizon line.
+    leveling: bool,
+    /// Horizon line being drawn (normalised image coordinates).
+    horizon: Option<((f32, f32), (f32, f32))>,
+    /// Crop when the current straighten gesture started; the fitted crop is
+    /// always derived from it, so scrubbing back towards 0° restores it.
+    angle_origin: Option<CropRect>,
     /// Catalogue file this session was opened from / last saved to.
     catalog_path: Option<PathBuf>,
     /// Bumped when the session is replaced, so stale background loads stop.
@@ -184,6 +193,9 @@ impl FrontierApp {
             look_for_new: LookParams::default(),
             last_mouse: Point::default(),
             window: None,
+            leveling: false,
+            horizon: None,
+            angle_origin: None,
             catalog_path: None,
             session_gen: 0,
         }
@@ -273,6 +285,15 @@ impl FrontierApp {
                     }
                 }
                 "multi" => self.selected = self.order(),
+                "straighten" => {
+                    self.tool = Tool::Crop;
+                    self.leveling = true;
+                    if let Some(f) = self.frame_mut() {
+                        f.params.angle = 3.5;
+                        f.params.crop = engine::fit_crop(f.params.crop, 3.5, f.proxy.width, f.proxy.height);
+                    }
+                    self.horizon = Some(((0.12, 0.62), (0.86, 0.55)));
+                }
                 "curve" => {
                     if let Some(f) = self.frame_mut() {
                         f.params.look.curves.rgb.points = vec![(0.0, 0.0), (0.25, 0.2), (0.75, 0.82), (1.0, 1.0)];
@@ -708,6 +729,9 @@ impl FrontierApp {
         if id != SliderId::JpegQuality {
             self.snapshot();
         }
+        if id == SliderId::Angle {
+            self.angle_origin = self.frame().map(|f| f.params.crop);
+        }
         self.drag = Some(Drag::Slider(id));
         self.drag_slider(id, ev.position, cx);
     }
@@ -731,6 +755,10 @@ impl FrontierApp {
             cx.notify();
             return;
         }
+        if id == SliderId::Angle {
+            self.set_angle(v, cx);
+            return;
+        }
         let Some(fr) = self.frame_mut() else { return };
         if (id.get(&fr.params.look) - v).abs() < 1e-6 {
             return;
@@ -742,7 +770,70 @@ impl FrontierApp {
         cx.notify();
     }
 
+    /// Straighten the current photo, keeping the crop inside the picture.
+    fn set_angle(&mut self, v: f32, cx: &mut Context<Self>) {
+        let origin = self.angle_origin;
+        let Some(fr) = self.frame_mut() else { return };
+        let v = v.clamp(-45.0, 45.0);
+        if (fr.params.angle - v).abs() < 1e-6 {
+            return;
+        }
+        fr.params.angle = v;
+        fr.params.crop = engine::fit_crop(origin.unwrap_or(fr.params.crop), v, fr.proxy.width, fr.proxy.height);
+        self.refresh(true);
+        cx.notify();
+    }
+
+    /// Turn the drawn line into a straighten angle: lines closer to
+    /// horizontal become level, steeper ones become plumb.
+    fn finish_horizon(&mut self, cx: &mut Context<Self>) {
+        let Some(((x0, y0), (x1, y1))) = self.horizon.take() else { return };
+        self.leveling = false;
+        let Some(r) = self.layout.borrow().image_rect else { return };
+        let (dx, dy) = ((x1 - x0) * f(r.size.width), (y1 - y0) * f(r.size.height));
+        if dx.hypot(dy) < 8.0 {
+            cx.notify();
+            return;
+        }
+        // screen y points down, so a positive angle tilts clockwise
+        let mut phi = dy.atan2(dx).to_degrees();
+        if phi > 90.0 {
+            phi -= 180.0;
+        } else if phi <= -90.0 {
+            phi += 180.0;
+        }
+        if phi.abs() > 45.0 {
+            phi -= 90.0 * phi.signum();
+        }
+        let Some(cur) = self.frame().map(|f| f.params.angle) else { return };
+        let target = ((cur - phi) * 100.0).round() / 100.0;
+        if target.abs() > 45.0 {
+            self.set_status("That line is tilted more than 45° — draw along the horizon or a vertical edge");
+            cx.notify();
+            return;
+        }
+        self.snapshot();
+        self.angle_origin = None;
+        self.set_angle(target, cx);
+        self.commit_thumb();
+        self.set_status(format!("Straightened to {}", SliderId::Angle.format(target)));
+        cx.notify();
+    }
+
+    fn toggle_leveling(&mut self, cx: &mut Context<Self>) {
+        if self.tool != Tool::Crop {
+            self.set_tool(Tool::Crop, cx);
+        }
+        self.leveling = !self.leveling;
+        self.horizon = None;
+        if self.leveling {
+            self.set_status("Draw a line along the horizon (or a vertical edge)");
+        }
+        cx.notify();
+    }
+
     fn end_gesture(&mut self, cx: &mut Context<Self>) {
+        self.angle_origin = None;
         self.commit_thumb();
         cx.notify();
     }
@@ -763,6 +854,12 @@ impl FrontierApp {
                 cx.notify();
             }
             Drag::Crop { handle, start, orig } => self.drag_crop(handle, start, orig, ev.position, cx),
+            Drag::Horizon { start } => {
+                if let Some(p) = self.image_coords(ev.position) {
+                    self.horizon = Some((start, (p.0.clamp(0.0, 1.0), p.1.clamp(0.0, 1.0))));
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -771,10 +868,11 @@ impl FrontierApp {
             match d {
                 Drag::Crop { .. } => {
                     if let Some(fr) = self.frame_mut() {
-                        fr.params.crop = fr.params.crop.normalized();
+                        fr.params.crop = engine::fit_crop(fr.params.crop.normalized(), fr.params.angle, fr.proxy.width, fr.proxy.height);
                     }
                     cx.notify();
                 }
+                Drag::Horizon { .. } => self.finish_horizon(cx),
                 Drag::Pan { .. } => {}
                 _ => self.end_gesture(cx),
             }
@@ -832,6 +930,12 @@ impl FrontierApp {
                     p.look.tint = tint.round();
                 });
                 self.tool = Tool::None;
+            }
+            Tool::Crop if self.leveling => {
+                let p = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                self.horizon = Some((p, p));
+                self.drag = Some(Drag::Horizon { start: p });
+                cx.notify();
             }
             Tool::Crop => {
                 let fr = self.frame().unwrap();
@@ -905,6 +1009,10 @@ impl FrontierApp {
     fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         let was = self.tool;
         self.tool = if self.tool == tool { Tool::None } else { tool };
+        if self.tool != Tool::Crop {
+            self.leveling = false;
+            self.horizon = None;
+        }
         if was == Tool::Crop || self.tool == Tool::Crop {
             if let Some(fr) = self.frame_mut() {
                 fr.params.crop = fr.params.crop.normalized();
@@ -1044,6 +1152,7 @@ impl FrontierApp {
             "right" | "down" => self.step(1, cx),
             "left" | "up" => self.step(-1, cx),
             "c" => self.set_tool(Tool::Crop, cx),
+            "l" => self.toggle_leveling(cx),
             "b" => self.set_tool(Tool::PickBase, cx),
             "w" => self.set_tool(Tool::PickNeutral, cx),
             "escape" | "enter" => {
@@ -1052,6 +1161,9 @@ impl FrontierApp {
                         self.selected = vec![c];
                     }
                     self.roll_focus = None;
+                } else if self.leveling && k.key == "escape" {
+                    self.leveling = false;
+                    self.horizon = None;
                 } else if self.tool != Tool::None {
                     self.set_tool(self.tool, cx)
                 }
@@ -1398,6 +1510,9 @@ impl FrontierApp {
         let crop_overlay = if self.tool == Tool::Crop { self.frame().map(|f| f.params.crop) } else { None };
         let empty = self.frames.is_empty();
         let tool = self.tool;
+        // While straightening, the thirds become a dashed 3×3 grid to align to.
+        let rotating = tool == Tool::Crop && (self.leveling || matches!(self.drag, Some(Drag::Slider(SliderId::Angle))));
+        let horizon = self.horizon;
 
         div()
             .id("viewer")
@@ -1405,7 +1520,7 @@ impl FrontierApp {
             .relative()
             .overflow_hidden()
             .bg(t::viewer_bg())
-            .when(tool == Tool::PickBase || tool == Tool::PickNeutral, |d| d.cursor(CursorStyle::Crosshair))
+            .when(tool == Tool::PickBase || tool == Tool::PickNeutral || self.leveling, |d| d.cursor(CursorStyle::Crosshair))
             .when(tool == Tool::None && zoom > 1.0, |d| d.cursor(CursorStyle::OpenHand))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.viewer_mouse_down(ev, window, cx)))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| this.on_scroll(ev, cx)))
@@ -1450,18 +1565,42 @@ impl FrontierApp {
                                         window.paint_quad(gpui::fill(Bounds::new(point(px(a), px(b2)), size(px(c2 - a), px(d2 - b2))), shade));
                                     }
                                 }
-                                // rule of thirds
+                                // rule of thirds; dashed and brighter while straightening
                                 for i in 1..3 {
                                     let fx = cl + (crr - cl) * i as f32 / 3.0;
                                     let fy = ct + (cb - ct) * i as f32 / 3.0;
-                                    window.paint_quad(gpui::fill(Bounds::new(point(px(fx), px(ct)), size(px(1.0), px(cb - ct))), t::white_a(0.25)));
-                                    window.paint_quad(gpui::fill(Bounds::new(point(px(cl), px(fy)), size(px(crr - cl), px(1.0))), t::white_a(0.25)));
+                                    if rotating {
+                                        dashed_line(window, (fx, ct), (fx, cb));
+                                        dashed_line(window, (cl, fy), (crr, fy));
+                                    } else {
+                                        window.paint_quad(gpui::fill(Bounds::new(point(px(fx), px(ct)), size(px(1.0), px(cb - ct))), t::white_a(0.25)));
+                                        window.paint_quad(gpui::fill(Bounds::new(point(px(cl), px(fy)), size(px(crr - cl), px(1.0))), t::white_a(0.25)));
+                                    }
                                 }
                                 window.paint_quad(quad(cr, px(0.0), gpui::transparent_black(), px(1.0), t::white_a(0.9), BorderStyle::Solid));
                                 let hs = 7.0;
                                 for (hx, hy) in [(cl, ct), (crr, ct), (cl, cb), (crr, cb), ((cl + crr) / 2.0, ct), ((cl + crr) / 2.0, cb), (cl, (ct + cb) / 2.0), (crr, (ct + cb) / 2.0)] {
                                     let hb = Bounds::new(point(px(hx - hs / 2.0), px(hy - hs / 2.0)), size(px(hs), px(hs)));
                                     window.paint_quad(quad(hb, px(1.5), t::text(), px(0.0), gpui::transparent_black(), BorderStyle::Solid));
+                                }
+                            }
+                            // the horizon line being drawn
+                            if let Some(((ax, ay), (bx, by))) = horizon {
+                                let (x0, y0) = (f(rect.origin.x), f(rect.origin.y));
+                                let a = point(px(x0 + ax * w), px(y0 + ay * h));
+                                let b = point(px(x0 + bx * w), px(y0 + by * h));
+                                for (width, col) in [(3.0, t::black_a(0.45)), (1.5, t::accent().into())] {
+                                    let mut pb = PathBuilder::stroke(px(width));
+                                    pb.move_to(a);
+                                    pb.line_to(b);
+                                    if let Ok(p) = pb.build() {
+                                        window.paint_path(p, col);
+                                    }
+                                }
+                                for p in [a, b] {
+                                    let r = 4.0;
+                                    let hb = Bounds::new(point(p.x - px(r), p.y - px(r)), size(px(2.0 * r), px(2.0 * r)));
+                                    window.paint_quad(quad(hb, px(r), t::accent(), px(0.0), gpui::transparent_black(), BorderStyle::Solid));
                                 }
                             }
                         });
@@ -1534,11 +1673,12 @@ impl FrontierApp {
                 )
             })
             .when(!empty, |d| d.child(self.toolbar(cx)))
+            .when(!empty && tool == Tool::Crop, |d| d.child(self.straighten_bar(cx)))
             .when_some(self.status.clone().filter(|(_, at)| at.elapsed().as_secs() < 6), |d, (msg, _)| {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(64.0))
+                        .bottom(px(if tool == Tool::Crop { 118.0 } else { 64.0 }))
                         .w_full()
                         .flex()
                         .justify_center()
@@ -1556,6 +1696,47 @@ impl FrontierApp {
                         ),
                 )
             })
+    }
+
+    /// Floating bar shown with the crop tool: fine angle, horizon tool, reset.
+    fn straighten_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let angle = self.frame().map(|f| f.params.angle).unwrap_or(0.0);
+        div()
+            .absolute()
+            .bottom(px(60.0))
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("straighten-bar")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .pl(px(14.0))
+                    .pr(px(6.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(t::panel_raised())
+                    .border_1()
+                    .border_color(t::border())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().w(px(240.0)).child(self.slider(SliderId::Angle, angle, cx)))
+                    .child(div().w(px(1.0)).h(px(22.0)).bg(t::border()))
+                    .child(
+                        button("level", "Level horizon", self.leveling)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_leveling(cx))),
+                    )
+                    .child(button("straighten-reset", "0°", false).on_click(cx.listener(|this, _, _, cx| {
+                        if this.frame().is_some_and(|f| f.params.angle != 0.0) {
+                            this.snapshot();
+                            this.angle_origin = None;
+                            this.set_angle(0.0, cx);
+                            this.commit_thumb();
+                        }
+                    }))),
+            )
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1605,7 +1786,7 @@ impl FrontierApp {
                     .child(tb("t-crop", "Crop", tool == Tool::Crop).on_click(cx.listener(|this, _, _, cx| this.set_tool(Tool::Crop, cx))))
                     .child(tb("t-autocrop", "Auto", false).on_click(cx.listener(|this, _, _, cx| {
                         let Some(fr) = this.frame() else { return };
-                        let c = pipeline::detect_frame(&fr.proxy, &fr.params.look);
+                        let c = engine::fit_crop(pipeline::detect_frame(&fr.proxy, &fr.params.look), fr.params.angle, fr.proxy.width, fr.proxy.height);
                         this.edit(cx, |p| p.crop = c);
                     })))
                     .child(tb("t-rotl", "↺", false).on_click(cx.listener(|this, _, _, cx| this.rotate(-1, cx))))
@@ -2141,6 +2322,33 @@ impl Render for FrontierApp {
                     .child(div().flex_1().flex().flex_col().min_w_0().child(self.viewer(cx)).when(!self.frames.is_empty(), |d| d.child(self.filmstrip(cx))))
                     .child(self.sidebar(cx)),
             )
+    }
+}
+
+/// A dashed guide line (axis-aligned), with a soft shadow so it reads on
+/// light and dark pictures alike.
+fn dashed_line(window: &mut Window, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+    const DASH: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let horizontal = (y1 - y0).abs() < (x1 - x0).abs();
+    let len = if horizontal { x1 - x0 } else { y1 - y0 };
+    let mut s = 0.0;
+    while s < len {
+        let l = DASH.min(len - s);
+        let (shadow, line) = if horizontal {
+            (
+                Bounds::new(point(px(x0 + s), px(y0 + 1.0)), size(px(l), px(1.0))),
+                Bounds::new(point(px(x0 + s), px(y0)), size(px(l), px(1.0))),
+            )
+        } else {
+            (
+                Bounds::new(point(px(x0 + 1.0), px(y0 + s)), size(px(1.0), px(l))),
+                Bounds::new(point(px(x0), px(y0 + s)), size(px(1.0), px(l))),
+            )
+        };
+        window.paint_quad(gpui::fill(shadow, t::black_a(0.45)));
+        window.paint_quad(gpui::fill(line, t::white_a(0.85)));
+        s += DASH + GAP;
     }
 }
 

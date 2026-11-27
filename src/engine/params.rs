@@ -264,6 +264,10 @@ pub struct EditParams {
     /// Quarter turns clockwise.
     pub rotation: u8,
     pub flip: bool,
+    /// Fine straightening in degrees, applied after the quarter turns
+    /// (positive turns the picture clockwise). The crop always stays inside
+    /// the rotated picture.
+    pub angle: f32,
     pub crop: CropRect,
     /// Film base colour (linear transmittance) picked by the user.
     pub film_base: Option<[f32; 3]>,
