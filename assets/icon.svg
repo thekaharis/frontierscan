@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Placeholder app icon: a strip of orange colour-negative film being
+       scanned — left of the scan line the frame is still a negative, right
+       of it the inverted positive. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#25272d"/>
+      <stop offset="1" stop-color="#0d0e11"/>
+    </linearGradient>
+    <linearGradient id="film" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f6b46e"/>
+      <stop offset="1" stop-color="#d9722f"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7fb2e3"/>
+      <stop offset="1" stop-color="#f4d7ae"/>
+    </linearGradient>
+    <linearGradient id="negsky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9c4a1c"/>
+      <stop offset="1" stop-color="#d27a3c"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#fff6e8" stop-opacity="1"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-10%" width="200%" height="120%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity="0.55"/>
+    </filter>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+    <clipPath id="frame"><rect x="-190" y="-118" width="380" height="236" rx="14"/></clipPath>
+    <clipPath id="negHalf"><rect x="-200" y="-130" width="210" height="260"/></clipPath>
+    <clipPath id="posHalf"><rect x="10" y="-130" width="200" height="260"/></clipPath>
+  </defs>
+
+  <!-- tile -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+  <g clip-path="url(#tile)">
+    <g transform="translate(512 520) rotate(-14)" filter="url(#shadow)">
+      <!-- film strip -->
+      <rect x="-560" y="-205" width="1120" height="410" rx="10" fill="url(#film)"/>
+      <!-- sprocket holes -->
+      <g fill="#17181c">
+        <rect x="-556" y="-182" width="38" height="50" rx="9"/><rect x="-488" y="-182" width="38" height="50" rx="9"/>
+        <rect x="-420" y="-182" width="38" height="50" rx="9"/><rect x="-352" y="-182" width="38" height="50" rx="9"/>
+        <rect x="-284" y="-182" width="38" height="50" rx="9"/><rect x="-216" y="-182" width="38" height="50" rx="9"/>
+        <rect x="-148" y="-182" width="38" height="50" rx="9"/><rect x="-80" y="-182" width="38" height="50" rx="9"/>
+        <rect x="-12" y="-182" width="38" height="50" rx="9"/><rect x="56" y="-182" width="38" height="50" rx="9"/>
+        <rect x="124" y="-182" width="38" height="50" rx="9"/><rect x="192" y="-182" width="38" height="50" rx="9"/>
+        <rect x="260" y="-182" width="38" height="50" rx="9"/><rect x="328" y="-182" width="38" height="50" rx="9"/>
+        <rect x="396" y="-182" width="38" height="50" rx="9"/><rect x="464" y="-182" width="38" height="50" rx="9"/>
+        <rect x="-556" y="132" width="38" height="50" rx="9"/><rect x="-488" y="132" width="38" height="50" rx="9"/>
+        <rect x="-420" y="132" width="38" height="50" rx="9"/><rect x="-352" y="132" width="38" height="50" rx="9"/>
+        <rect x="-284" y="132" width="38" height="50" rx="9"/><rect x="-216" y="132" width="38" height="50" rx="9"/>
+        <rect x="-148" y="132" width="38" height="50" rx="9"/><rect x="-80" y="132" width="38" height="50" rx="9"/>
+        <rect x="-12" y="132" width="38" height="50" rx="9"/><rect x="56" y="132" width="38" height="50" rx="9"/>
+        <rect x="124" y="132" width="38" height="50" rx="9"/><rect x="192" y="132" width="38" height="50" rx="9"/>
+        <rect x="260" y="132" width="38" height="50" rx="9"/><rect x="328" y="132" width="38" height="50" rx="9"/>
+        <rect x="396" y="132" width="38" height="50" rx="9"/><rect x="464" y="132" width="38" height="50" rx="9"/>
+      </g>
+      <!-- neighbouring frames (faint) -->
+      <rect x="-610" y="-118" width="380" height="236" rx="14" fill="#a9521f" opacity="0.55"/>
+      <rect x="230" y="-118" width="380" height="236" rx="14" fill="#a9521f" opacity="0.55"/>
+
+      <!-- the frame being scanned -->
+      <g clip-path="url(#frame)">
+        <!-- negative half -->
+        <g clip-path="url(#negHalf)">
+          <rect x="-190" y="-118" width="380" height="236" fill="url(#negsky)"/>
+          <circle cx="92" cy="-40" r="34" fill="#5a2a12"/>
+          <path d="M-190 70 L-110 -10 L-40 50 L40 -30 L190 80 L190 118 L-190 118 Z" fill="#f2c08e"/>
+          <path d="M-190 100 L-60 40 L60 90 L190 60 L190 118 L-190 118 Z" fill="#f9dab8"/>
+        </g>
+        <!-- positive half -->
+        <g clip-path="url(#posHalf)">
+          <rect x="-190" y="-118" width="380" height="236" fill="url(#sky)"/>
+          <circle cx="92" cy="-40" r="34" fill="#ffd07a"/>
+          <path d="M-190 70 L-110 -10 L-40 50 L40 -30 L190 80 L190 118 L-190 118 Z" fill="#4a5d73"/>
+          <path d="M-190 100 L-60 40 L60 90 L190 60 L190 118 L-190 118 Z" fill="#2b3746"/>
+        </g>
+      </g>
+      <rect x="-190" y="-118" width="380" height="236" rx="14" fill="none" stroke="#000" stroke-opacity="0.25" stroke-width="3"/>
+
+      <!-- scan beam -->
+      <rect x="-6" y="-260" width="32" height="520" fill="url(#beam)" filter="url(#glow)" opacity="0.9"/>
+      <rect x="6" y="-250" width="8" height="500" rx="4" fill="#fffaf0"/>
+    </g>
+  </g>
+</svg>
