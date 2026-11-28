@@ -34,10 +34,15 @@ pub struct Frame {
     pub full_size: (u32, u32),
     base_proxy: Arc<LinearImage>,
     base_thumb: Arc<LinearImage>,
-    /// Proxy/thumbnail with the current rotation & flip applied.
+    /// Quarter-turn + flip cache so fine-angle scrubbing doesn't re-run orient().
+    oriented_proxy: Arc<LinearImage>,
+    oriented_key: (u8, bool),
+    /// Proxy with the current rotation, flip & fine angle applied.
     pub proxy: Arc<LinearImage>,
+    proxy_key: (u8, bool, u32),
+    /// Thumbnail source with rotation, flip & fine angle applied (updated lazily).
     pub thumb_src: Arc<LinearImage>,
-    oriented_for: (u8, bool, u32),
+    thumb_key: (u8, bool, u32),
     pub params: EditParams,
     pub analysis: Analysis,
     analysis_key: Option<String>,
@@ -47,59 +52,94 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn new(path: PathBuf, data: LoadedData, look: LookParams) -> Self {
+    fn from_loaded(path: PathBuf, data: LoadedData, params: EditParams) -> Self {
         let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let base_proxy = Arc::new(data.proxy);
         let base_thumb = Arc::new(data.thumb_src);
-        let mut f = Self {
+        Self {
             id: 0,
             path,
             name,
             full_size: data.full_size,
+            oriented_proxy: base_proxy.clone(),
+            oriented_key: (0, false),
             proxy: base_proxy.clone(),
+            proxy_key: (0, false, 0f32.to_bits()),
             thumb_src: base_thumb.clone(),
+            thumb_key: (0, false, 0f32.to_bits()),
             base_proxy,
             base_thumb,
-            oriented_for: (0, false, 0f32.to_bits()),
-            params: EditParams { look, ..Default::default() },
+            params,
             analysis: Analysis::default(),
             analysis_key: None,
             thumb: None,
             undo: Vec::new(),
             redo: Vec::new(),
-        };
+        }
+    }
+
+    pub fn new(path: PathBuf, data: LoadedData, look: LookParams) -> Self {
+        let mut f = Self::from_loaded(path, data, EditParams { look, ..Default::default() });
         // Default to landscape: portrait scans are turned 90° counter-clockwise
         // (film scanners typically write landscape frames with the top on the
         // right). Undo / the rotate buttons restore a genuine portrait frame.
         if f.base_proxy.height > f.base_proxy.width {
             f.params.rotation = 3;
         }
-        f.update_analysis();
+        f.ensure_oriented();
         // Trim rebate & holder automatically on import.
         let crop = engine::pipeline::detect_frame(&f.proxy, &f.params.look);
         if !crop.is_full() {
             f.params.crop = crop;
-            f.update_analysis();
         }
+        f.update_analysis();
         f
     }
 
     /// A frame from a catalogue: its saved settings are used as they are
     /// (no landscape default, no auto-crop).
     pub fn restore(path: PathBuf, data: LoadedData, params: EditParams) -> Self {
-        let mut f = Self::new(path, data, params.look.clone());
-        f.params = params;
+        let mut f = Self::from_loaded(path, data, params);
         f.update_analysis();
         f
     }
 
     pub fn ensure_oriented(&mut self) {
+        let rot = self.params.rotation % 4;
+        let flip = self.params.flip;
         let angle = self.params.angle;
-        let key = (self.params.rotation % 4, self.params.flip, angle.to_bits());
-        if key != self.oriented_for {
-            self.proxy = Arc::new(engine::geometry(&self.base_proxy, key.0, key.1, angle));
-            self.thumb_src = Arc::new(engine::geometry(&self.base_thumb, key.0, key.1, angle));
-            self.oriented_for = key;
+        let okey = (rot, flip);
+        if okey != self.oriented_key {
+            self.oriented_proxy = if okey == (0, false) {
+                self.base_proxy.clone()
+            } else {
+                Arc::new(engine::orient(&self.base_proxy, rot, flip))
+            };
+            self.oriented_key = okey;
+        }
+        let pkey = (rot, flip, angle.to_bits());
+        if pkey != self.proxy_key {
+            self.proxy = if angle.abs() < 1e-4 {
+                self.oriented_proxy.clone()
+            } else {
+                Arc::new(engine::straighten(&self.oriented_proxy, angle))
+            };
+            self.proxy_key = pkey;
+        }
+    }
+
+    fn ensure_thumb_oriented(&mut self) {
+        let rot = self.params.rotation % 4;
+        let flip = self.params.flip;
+        let angle = self.params.angle;
+        let tkey = (rot, flip, angle.to_bits());
+        if tkey != self.thumb_key {
+            self.thumb_src = if rot == 0 && !flip && angle.abs() < 1e-4 {
+                self.base_thumb.clone()
+            } else {
+                Arc::new(engine::geometry(&self.base_thumb, rot, flip, angle))
+            };
+            self.thumb_key = tkey;
         }
     }
 
@@ -119,11 +159,17 @@ impl Frame {
 
     pub fn render_thumb(&mut self) -> Option<Arc<RenderImage>> {
         self.update_analysis();
-        let pipe = Pipeline::new(&self.params.look, &self.analysis);
+        self.render_thumb_cached_analysis()
+    }
+
+    /// Re-render the thumbnail without re-orienting the 2400 px proxy or
+    /// re-running density analysis (safe when only orientation/look changed).
+    pub fn render_thumb_cached_analysis(&mut self) -> Option<Arc<RenderImage>> {
+        self.ensure_thumb_oriented();
+        let pipe = Pipeline::for_thumb(&self.params.look, &self.analysis);
         let region = self.params.crop.to_pixels(self.thumb_src.width, self.thumb_src.height);
         let buf = pipe.render_bgra8(&self.thumb_src, region);
-        let old = self.thumb.replace(bgra_to_render_image(buf, region.2, region.3));
-        old
+        self.thumb.replace(bgra_to_render_image(buf, region.2, region.3))
     }
 }
 

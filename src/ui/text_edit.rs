@@ -14,8 +14,7 @@ pub struct TextEdit {
 }
 
 impl TextEdit {
-    /// Start editing with the whole text selected, like clicking into a
-    /// field with the keyboard: typing replaces it.
+    /// Start editing with the caret at the end of `text`.
     pub fn new(text: String) -> Self {
         let end = text.len();
         Self { text, anchor: end, cursor: end }

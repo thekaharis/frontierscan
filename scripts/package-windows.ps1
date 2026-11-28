@@ -15,8 +15,13 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
 
 if (-not $env:GPUI_FXC_PATH -and -not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
     $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending | Select-Object -First 1
-    if ($fxc) { $env:GPUI_FXC_PATH = $fxc.FullName; Write-Host "fxc: $($fxc.FullName)" }
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if ($fxc) {
+        $env:GPUI_FXC_PATH = $fxc.FullName
+        Write-Host "fxc: $($fxc.FullName)"
+    } else {
+        throw "fxc.exe not found (install the Windows 10/11 SDK or set GPUI_FXC_PATH)"
+    }
 }
 
 Write-Host "Building frontierscan $version"

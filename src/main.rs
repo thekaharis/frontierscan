@@ -51,6 +51,8 @@ fn main() {
             KeyBinding::new("secondary-shift-e", ExportAll, None),
             KeyBinding::new("secondary-z", Undo, None),
             KeyBinding::new("secondary-shift-z", Redo, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-y", Redo, None),
             KeyBinding::new("secondary-shift-c", CopySettings, None),
             KeyBinding::new("secondary-shift-v", PasteSettings, None),
             KeyBinding::new("secondary-shift-s", SyncAll, None),

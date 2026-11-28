@@ -209,3 +209,105 @@ fn fit_crop_stays_inside_rotated_picture() {
     let off = CropRect { x0: 0.6, y0: 0.1, x1: 0.95, y1: 0.4 };
     assert_eq!(engine::fit_crop(off, 0.0, w, h), off);
 }
+
+/// A borderless photo with a dark shadow band at 20–30% from an edge (darker
+/// than the centre's shadows) must NOT be chopped by auto-crop.
+#[test]
+fn autocrop_does_not_chop_borderless_photo_with_interior_shadow_band() {
+    let (w, h) = (800usize, 600usize);
+    let base = [52000u16, 30000, 16000];
+    let mut data = vec![0u16; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let px = if (120..180).contains(&y) {
+                // thin/clear band at 20–30% from the top, but outer 0..20% is normal picture
+                base
+            } else {
+                let t = ((x * 7 + y * 13) % 97) as f32 / 97.0 * 0.5 + 0.25;
+                let d = 0.4 + 1.2 * t;
+                base.map(|b| (b as f32 * 10f32.powf(-d)) as u16)
+            };
+            data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&px);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let c = detect_frame(&img, &LookParams::default());
+    assert!(c.is_full(), "borderless photo should not be cropped: {c:?}");
+}
+
+/// Single-pass rotate180 and rotate270 match repeated rotate90, and
+/// straighten_region matches cropping after full straighten.
+#[test]
+fn fast_geometry_matches_reference() {
+    use frontierscan::engine::decode::{rotate180, rotate270, rotate90};
+    let img = synthetic_negative();
+    let r2_ref = rotate90(&rotate90(&img));
+    let r2_fast = rotate180(&img);
+    assert_eq!((r2_fast.width, r2_fast.height), (r2_ref.width, r2_ref.height));
+    assert_eq!(r2_fast.data, r2_ref.data);
+
+    let r3_ref = rotate90(&r2_ref);
+    let r3_fast = rotate270(&img);
+    assert_eq!((r3_fast.width, r3_fast.height), (r3_ref.width, r3_ref.height));
+    assert_eq!(r3_fast.data, r3_ref.data);
+
+    let full = engine::straighten(&img, 7.25);
+    let reg = (40, 10, 150, 40);
+    let sub = engine::straighten_region(&img, 7.25, reg);
+    assert_eq!((sub.width, sub.height), (reg.2, reg.3));
+    for y in 0..reg.3 as usize {
+        let a = &sub.data[y * reg.2 as usize * 3..(y + 1) * reg.2 as usize * 3];
+        let b_start = ((reg.1 as usize + y) * full.width as usize + reg.0 as usize) * 3;
+        let b = &full.data[b_start..b_start + reg.2 as usize * 3];
+        assert_eq!(a, b, "row {y} mismatch");
+    }
+}
+
+/// Fused BGRA+histogram matches the two-pass path, and lightweight thumb
+/// pipeline matches the full LUT pipeline within 1 code value.
+#[test]
+fn fused_histogram_and_thumb_pipeline_match_full() {
+    let img = synthetic_negative();
+    let look = LookParams::default();
+    let a = analyze(&img, &CropRect::default(), &look, None);
+    let full = Pipeline::new(&look, &a);
+    let region = (0, 0, img.width, img.height);
+    let buf_ref = full.render_bgra8(&img, region);
+    let hist_ref = histogram_bgra(&buf_ref);
+    let (buf_fused, hist_fused) = full.render_bgra8_with_histogram(&img, region);
+    assert_eq!(buf_fused, buf_ref);
+    assert_eq!(hist_fused, hist_ref);
+
+    let thumb = Pipeline::for_thumb(&look, &a);
+    let buf_thumb = thumb.render_bgra8(&img, region);
+    let max_diff = buf_thumb
+        .iter()
+        .zip(&buf_ref)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(max_diff <= 1, "thumb pipeline drifted by {max_diff}");
+}
+
+/// Typed LookParams::propagate_diff copies only changed fields and preserves
+/// untouched curve channels on other frames.
+#[test]
+fn propagate_diff_preserves_other_curve_channels() {
+    let before = LookParams::default();
+    let mut after = before.clone();
+    after.exposure = 0.75;
+    after.curves.r.points = vec![(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)];
+
+    let mut target = LookParams { temperature: -20.0, ..Default::default() };
+    target.curves.b.points = vec![(0.0, 0.05), (0.5, 0.45), (1.0, 1.0)];
+
+    assert!(LookParams::propagate_diff(&before, &after, &mut target));
+    assert_eq!(target.exposure, 0.75);
+    assert_eq!(target.temperature, -20.0, "untouched slider must stay");
+    assert_eq!(target.curves.r.points, after.curves.r.points);
+    assert_eq!(
+        target.curves.b.points,
+        vec![(0.0, 0.05), (0.5, 0.45), (1.0, 1.0)],
+        "untouched curve channel must stay"
+    );
+}

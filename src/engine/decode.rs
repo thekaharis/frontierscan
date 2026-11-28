@@ -118,7 +118,7 @@ fn load_raw(path: &Path) -> Result<LinearImage> {
         Intermediate::ThreeColor(px) => px
             .data
             .par_iter()
-            .flat_map_iter(|p| p.iter().map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16).collect::<Vec<_>>())
+            .flat_map_iter(|p| p.map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16))
             .collect(),
         Intermediate::Monochrome(px) => px
             .data
@@ -147,8 +147,8 @@ fn apply_raw_orientation(img: LinearImage, o: rawler::Orientation) -> LinearImag
     use rawler::Orientation as O;
     match o {
         O::Rotate90 => rotate90(&img),
-        O::Rotate180 => rotate90(&rotate90(&img)),
-        O::Rotate270 => rotate90(&rotate90(&rotate90(&img))),
+        O::Rotate180 => rotate180(&img),
+        O::Rotate270 => rotate270(&img),
         _ => img,
     }
 }
@@ -169,6 +169,35 @@ pub fn rotate90(img: &LinearImage) -> LinearImage {
     LinearImage { width: h as u32, height: w as u32, data: out }
 }
 
+/// 180° rotation in a single pass.
+pub fn rotate180(img: &LinearImage) -> LinearImage {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut out = vec![0u16; img.data.len()];
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(ny, row)| {
+        let src_row = &img.data[(h - 1 - ny) * w * 3..(h - ny) * w * 3];
+        for nx in 0..w {
+            let s = (w - 1 - nx) * 3;
+            row[nx * 3..nx * 3 + 3].copy_from_slice(&src_row[s..s + 3]);
+        }
+    });
+    LinearImage { width: img.width, height: img.height, data: out }
+}
+
+/// Clockwise 270° (90° CCW) rotation in a single pass.
+pub fn rotate270(img: &LinearImage) -> LinearImage {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut out = vec![0u16; img.data.len()];
+    // new width = h, new height = w ; dst(x', y') = src(x = w-1-y', y = x')
+    out.par_chunks_mut(h * 3).enumerate().for_each(|(ny, row)| {
+        let sx = w - 1 - ny;
+        for nx in 0..h {
+            let s = (nx * w + sx) * 3;
+            row[nx * 3..nx * 3 + 3].copy_from_slice(&img.data[s..s + 3]);
+        }
+    });
+    LinearImage { width: h as u32, height: w as u32, data: out }
+}
+
 pub fn flip_h(img: &LinearImage) -> LinearImage {
     let w = img.width as usize;
     let mut out = img.data.clone();
@@ -180,6 +209,18 @@ pub fn flip_h(img: &LinearImage) -> LinearImage {
         }
     });
     LinearImage { width: img.width, height: img.height, data: out }
+}
+
+/// Flip horizontally in place (avoids an extra full-image clone after rotating).
+pub fn flip_h_in_place(img: &mut LinearImage) {
+    let w = img.width as usize;
+    img.data.par_chunks_mut(w * 3).for_each(|row| {
+        for x in 0..w / 2 {
+            for c in 0..3 {
+                row.swap(x * 3 + c, (w - 1 - x) * 3 + c);
+            }
+        }
+    });
 }
 
 /// Area-average downscale so the long edge is at most `max_edge`.

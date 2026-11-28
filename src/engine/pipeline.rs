@@ -226,10 +226,12 @@ pub fn analyze(img: &LinearImage, roi: &CropRect, look: &LookParams, film_base: 
 /// Compiled, ready-to-run pipeline for one set of parameters.
 pub struct Pipeline {
     film: FilmType,
-    /// Colour/slide: input u16 → display value, per channel.
+    /// Colour/slide: input u16 → display value, per channel (empty in thumb mode).
     lut: [Vec<f32>; 3],
-    /// B&W: normalised x → display value, per channel (allows toning).
+    /// Normalised x → display value, per channel (B&W + direct thumbnail mode).
     tone: [Vec<f32>; 3],
+    lo: [f32; 3],
+    inv: [f32; 3],
     bw_lo: f32,
     bw_inv: f32,
     matrix: Option<[[f32; 3]; 3]>,
@@ -269,6 +271,16 @@ fn tone_fn(x: f32, look: &LookParams) -> f32 {
 
 impl Pipeline {
     pub fn new(look: &LookParams, analysis: &Analysis) -> Self {
+        Self::build(look, analysis, true)
+    }
+
+    /// Lightweight pipeline for thumbnails: skips building the 3 × 65,536 LUTs
+    /// (768 KB) and samples the 4,096-entry tone curves directly per pixel.
+    pub fn for_thumb(look: &LookParams, analysis: &Analysis) -> Self {
+        Self::build(look, analysis, false)
+    }
+
+    fn build(look: &LookParams, analysis: &Analysis, build_u16_lut: bool) -> Self {
         let film = look.film;
         // White balance as log-domain filtration.
         let t = (look.temperature + base_temperature(look.film)) / 100.0 * TEMP_SCALE;
@@ -288,29 +300,32 @@ impl Pipeline {
 
         // Tone tables over x ∈ [X_MIN, X_MAX].
         let tone: [Vec<f32>; 3] = std::array::from_fn(|c| {
-            (0..TONE_N)
-                .into_par_iter()
-                .map(|i| {
-                    let x = X_MIN + (X_MAX - X_MIN) * i as f32 / (TONE_N - 1) as f32;
-                    let y = tone_fn(x + offs[c], look);
-                    sample(&chan[c], sample(&master, y))
-                })
-                .collect()
+            let map_i = |i: usize| {
+                let x = X_MIN + (X_MAX - X_MIN) * i as f32 / (TONE_N - 1) as f32;
+                let y = tone_fn(x + offs[c], look);
+                sample(&chan[c], sample(&master, y))
+            };
+            if build_u16_lut {
+                (0..TONE_N).into_par_iter().map(map_i).collect()
+            } else {
+                (0..TONE_N).map(map_i).collect()
+            }
         });
 
         let ranges = channel_ranges(look, analysis);
+        let inv = std::array::from_fn(|c| 1.0 / ranges[c].max(0.02));
         let dt = density_table();
 
-        let lut: [Vec<f32>; 3] = if film == FilmType::BwNegative {
+        let lut: [Vec<f32>; 3] = if film == FilmType::BwNegative || !build_u16_lut {
             [Vec::new(), Vec::new(), Vec::new()]
         } else {
             std::array::from_fn(|c| {
-                let inv = 1.0 / ranges[c].max(0.02);
+                let inv_c = inv[c];
                 let lo = analysis.lo[c];
                 let tone = &tone[c];
                 dt.par_iter()
                     .map(|&d| {
-                        let mut x = (d - lo) * inv;
+                        let mut x = (d - lo) * inv_c;
                         if film == FilmType::Positive {
                             x = 1.0 - x;
                         }
@@ -329,6 +344,8 @@ impl Pipeline {
             film,
             lut,
             tone,
+            lo: analysis.lo,
+            inv,
             bw_lo: analysis.lo[0],
             bw_inv: 1.0 / (analysis.hi[0] - analysis.lo[0]).max(0.02),
             matrix,
@@ -336,16 +353,26 @@ impl Pipeline {
     }
 
     #[inline(always)]
-    fn pixel(&self, p: &[u16]) -> [f32; 3] {
+    fn pixel(&self, p: &[u16], dt: &[f32]) -> [f32; 3] {
         let mut v = if self.film == FilmType::BwNegative {
-            let dt = density_table();
             let d = (dt[p[0] as usize] + dt[p[1] as usize] + dt[p[2] as usize]) * (1.0 / 3.0);
             let x = (d - self.bw_lo) * self.bw_inv;
             let f = ((x - X_MIN) / (X_MAX - X_MIN)).clamp(0.0, 1.0) * (TONE_N - 1) as f32;
             let i = f as usize;
             [self.tone[0][i], self.tone[1][i], self.tone[2][i]]
-        } else {
+        } else if !self.lut[0].is_empty() {
             [self.lut[0][p[0] as usize], self.lut[1][p[1] as usize], self.lut[2][p[2] as usize]]
+        } else {
+            let positive = self.film == FilmType::Positive;
+            std::array::from_fn(|c| {
+                let mut x = (dt[p[c] as usize] - self.lo[c]) * self.inv[c];
+                if positive {
+                    x = 1.0 - x;
+                }
+                let f = ((x - X_MIN) / (X_MAX - X_MIN)).clamp(0.0, 1.0) * (TONE_N - 1) as f32;
+                let i = f as usize;
+                self.tone[c][i]
+            })
         };
         if let Some(m) = &self.matrix {
             let [r, g, b] = v;
@@ -362,12 +389,27 @@ impl Pipeline {
     pub fn render_bgra8(&self, img: &LinearImage, region: (u32, u32, u32, u32)) -> Vec<u8> {
         let (rx, ry, rw, rh) = region;
         let w = img.width as usize;
+        let dt = density_table();
         let mut out = vec![0u8; rw as usize * rh as usize * 4];
+        if rw as usize * rh as usize <= 65_536 {
+            for (y, row) in out.chunks_exact_mut(rw as usize * 4).enumerate() {
+                let sy = ry as usize + y;
+                let src = &img.data[(sy * w + rx as usize) * 3..(sy * w + (rx + rw) as usize) * 3];
+                for (o, p) in row.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                    let v = self.pixel(p, dt);
+                    o[0] = (v[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    o[1] = (v[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    o[2] = (v[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    o[3] = 255;
+                }
+            }
+            return out;
+        }
         out.par_chunks_mut(rw as usize * 4).enumerate().for_each(|(y, row)| {
             let sy = ry as usize + y;
             let src = &img.data[(sy * w + rx as usize) * 3..(sy * w + (rx + rw) as usize) * 3];
             for (o, p) in row.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
-                let v = self.pixel(p);
+                let v = self.pixel(p, dt);
                 o[0] = (v[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 o[1] = (v[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 o[2] = (v[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -377,15 +419,61 @@ impl Pipeline {
         out
     }
 
+    /// Render a region into BGRA8 and accumulate its per-channel RGB histogram
+    /// in the same pass (avoids a second full-buffer read).
+    pub fn render_bgra8_with_histogram(&self, img: &LinearImage, region: (u32, u32, u32, u32)) -> (Vec<u8>, [[u32; 256]; 3]) {
+        let (rx, ry, rw, rh) = region;
+        let w = img.width as usize;
+        let dt = density_table();
+        let mut out = vec![0u8; rw as usize * rh as usize * 4];
+        let hist = out
+            .par_chunks_mut(rw as usize * 4)
+            .enumerate()
+            .fold(
+                || [[0u32; 256]; 3],
+                |mut h, (y, row)| {
+                    let sy = ry as usize + y;
+                    let src = &img.data[(sy * w + rx as usize) * 3..(sy * w + (rx + rw) as usize) * 3];
+                    for (o, p) in row.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                        let v = self.pixel(p, dt);
+                        let r = (v[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let g = (v[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let b = (v[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        o[0] = b;
+                        o[1] = g;
+                        o[2] = r;
+                        o[3] = 255;
+                        h[0][r as usize] += 1;
+                        h[1][g as usize] += 1;
+                        h[2][b as usize] += 1;
+                    }
+                    h
+                },
+            )
+            .reduce(
+                || [[0u32; 256]; 3],
+                |mut a, b| {
+                    for c in 0..3 {
+                        for i in 0..256 {
+                            a[c][i] += b[c][i];
+                        }
+                    }
+                    a
+                },
+            );
+        (out, hist)
+    }
+
     pub fn render_rgb8(&self, img: &LinearImage, region: (u32, u32, u32, u32)) -> Vec<u8> {
         let (rx, ry, rw, rh) = region;
         let w = img.width as usize;
+        let dt = density_table();
         let mut out = vec![0u8; rw as usize * rh as usize * 3];
         out.par_chunks_mut(rw as usize * 3).enumerate().for_each(|(y, row)| {
             let sy = ry as usize + y;
             let src = &img.data[(sy * w + rx as usize) * 3..(sy * w + (rx + rw) as usize) * 3];
             for (o, p) in row.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                let v = self.pixel(p);
+                let v = self.pixel(p, dt);
                 for c in 0..3 {
                     o[c] = (v[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 }
@@ -397,12 +485,13 @@ impl Pipeline {
     pub fn render_rgb16(&self, img: &LinearImage, region: (u32, u32, u32, u32)) -> Vec<u16> {
         let (rx, ry, rw, rh) = region;
         let w = img.width as usize;
+        let dt = density_table();
         let mut out = vec![0u16; rw as usize * rh as usize * 3];
         out.par_chunks_mut(rw as usize * 3).enumerate().for_each(|(y, row)| {
             let sy = ry as usize + y;
             let src = &img.data[(sy * w + rx as usize) * 3..(sy * w + (rx + rw) as usize) * 3];
             for (o, p) in row.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
-                let v = self.pixel(p);
+                let v = self.pixel(p, dt);
                 for c in 0..3 {
                     o[c] = (v[c].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 }
@@ -553,43 +642,85 @@ pub fn detect_frame(img: &LinearImage, look: &LookParams) -> CropRect {
     let lo_sum: f32 = analysis.lo.iter().sum();
     let hi_sum: f32 = analysis.hi.iter().sum();
     let span = (hi_sum - lo_sum).max(0.1);
-    let is_border = |p: &[u16]| -> bool {
-        let s = dt[p[0] as usize] + dt[p[1] as usize] + dt[p[2] as usize];
-        s < lo_sum - 0.02 * span || s > hi_sum + 0.35 * span
-    };
-    let row_frac: Vec<f32> = (0..h)
+    let is_border = |s: f32| -> bool { s < lo_sum - 0.02 * span || s > hi_sum + 0.35 * span };
+    // Single cache-friendly row-major pass computing per-row and per-column
+    // border counts plus density mean/variance (to recognise flat opaque masks
+    // whose black level sits slightly below hi_sum + 0.35 * span).
+    let (row_stats, col_stats) = (0..h)
         .into_par_iter()
-        .map(|y| {
-            let r = &img.data[y * w * 3..(y + 1) * w * 3];
-            let n = r.chunks_exact(3).step_by(2).filter(|p| is_border(p)).count();
-            n as f32 / (w as f32 / 2.0).max(1.0)
-        })
-        .collect();
-    let col_frac: Vec<f32> = (0..w)
-        .into_par_iter()
-        .map(|x| {
-            let mut n = 0;
-            let mut t = 0;
-            for y in (0..h).step_by(2) {
-                let i = (y * w + x) * 3;
-                if is_border(&img.data[i..i + 3]) {
-                    n += 1;
+        .fold(
+            || (Vec::new(), vec![(0u32, 0f64, 0f64); w]),
+            |(mut rows, mut cols), y| {
+                let r = &img.data[y * w * 3..(y + 1) * w * 3];
+                let mut rc = 0u32;
+                let (mut rsum, mut rsq) = (0f64, 0f64);
+                for (x, p) in r.chunks_exact(3).enumerate() {
+                    let s = dt[p[0] as usize] + dt[p[1] as usize] + dt[p[2] as usize];
+                    let sd = s as f64;
+                    rsum += sd;
+                    rsq += sd * sd;
+                    let c = &mut cols[x];
+                    c.1 += sd;
+                    c.2 += sd * sd;
+                    if is_border(s) {
+                        rc += 1;
+                        c.0 += 1;
+                    }
                 }
-                t += 1;
-            }
-            n as f32 / t.max(1) as f32
-        })
+                rows.push((y, rc, rsum, rsq));
+                (rows, cols)
+            },
+        )
+        .reduce(
+            || (Vec::new(), vec![(0u32, 0f64, 0f64); w]),
+            |(mut r1, mut c1), (r2, c2)| {
+                r1.extend(r2);
+                c1.iter_mut().zip(c2).for_each(|(a, b)| {
+                    a.0 += b.0;
+                    a.1 += b.1;
+                    a.2 += b.2;
+                });
+                (r1, c1)
+            },
+        );
+    let line_is_border = |cnt: u32, sum: f64, sq: f64, len: usize| -> bool {
+        let n = (len as f64).max(1.0);
+        if cnt as f32 / n as f32 > 0.45 {
+            return true;
+        }
+        // Uniform opaque mask/holder (denser than picture highlights, flat).
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        mean as f32 > hi_sum && (var.sqrt() as f32) < 0.08 * span
+    };
+    let mut row_border = vec![false; h];
+    for (y, rc, rsum, rsq) in row_stats {
+        row_border[y] = line_is_border(rc, rsum, rsq, w);
+    }
+    let col_border: Vec<bool> = col_stats
+        .into_iter()
+        .map(|(cc, csum, csq)| line_is_border(cc, csum, csq, h))
         .collect();
-    // Walk inwards while the line is mostly border. Camera scans can have a
-    // wide surround, so up to 35% per side may go (the centre is never cut).
-    let trim = |f: &[f32], rev: bool| -> usize {
+    // Walk inwards while the line is border. Camera scans can have a wide
+    // surround, so up to 35% per side may go, but stop once we are firmly
+    // inside the picture (allowing a small gap for the soft transition between
+    // an opaque holder and the clear film rebate).
+    let trim = |f: &[bool], rev: bool| -> usize {
         let len = f.len();
         let max = (len as f32 * 0.35) as usize;
+        let gap_limit = (len / 40).max(12);
         let mut last = 0;
+        let mut non_border_run = 0;
         for i in 0..max {
-            let v = if rev { f[len - 1 - i] } else { f[i] };
-            if v > 0.45 {
+            let b = if rev { f[len - 1 - i] } else { f[i] };
+            if b {
                 last = i + 1;
+                non_border_run = 0;
+            } else {
+                non_border_run += 1;
+                if non_border_run > gap_limit {
+                    break;
+                }
             }
         }
         // small safety margin to swallow the soft edge of the rebate
@@ -599,10 +730,10 @@ pub fn detect_frame(img: &LinearImage, look: &LookParams) -> CropRect {
             0
         }
     };
-    let t = trim(&row_frac, false);
-    let b = trim(&row_frac, true);
-    let l = trim(&col_frac, false);
-    let r = trim(&col_frac, true);
+    let t = trim(&row_border, false);
+    let b = trim(&row_border, true);
+    let l = trim(&col_border, false);
+    let r = trim(&col_border, true);
     CropRect {
         x0: l as f32 / w as f32,
         y0: t as f32 / h as f32,

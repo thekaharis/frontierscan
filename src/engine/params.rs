@@ -231,6 +231,44 @@ pub struct LookParams {
     pub curves: Curves,
 }
 
+impl LookParams {
+    /// Copy only the fields that changed between `before` and `after` onto
+    /// `dst`, including individual curve channels (no JSON round-trip).
+    pub fn propagate_diff(before: &Self, after: &Self, dst: &mut Self) -> bool {
+        let mut changed = false;
+        macro_rules! sync {
+            ($($field:tt).+) => {
+                if before.$($field).+ != after.$($field).+ {
+                    dst.$($field).+ = after.$($field).+.clone();
+                    changed = true;
+                }
+            };
+        }
+        sync!(film);
+        sync!(tone);
+        sync!(auto_color);
+        sync!(balance);
+        sync!(clip_black);
+        sync!(clip_white);
+        sync!(exposure);
+        sync!(brightness);
+        sync!(contrast);
+        sync!(highlights);
+        sync!(shadows);
+        sync!(whites);
+        sync!(blacks);
+        sync!(temperature);
+        sync!(tint);
+        sync!(hue);
+        sync!(saturation);
+        sync!(curves.rgb);
+        sync!(curves.r);
+        sync!(curves.g);
+        sync!(curves.b);
+        changed
+    }
+}
+
 impl Default for LookParams {
     fn default() -> Self {
         Self {

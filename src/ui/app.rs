@@ -91,14 +91,61 @@ enum Drag {
     TextSelect(Field),
 }
 
-/// Where a text field's line was painted, for mapping clicks to the caret.
+/// Where a text field's line was painted, for mapping clicks to the caret
+/// and detecting clicks outside the field.
 struct FieldGeom {
     line: gpui::ShapedLine,
+    /// Outer hit box of the text field (including padding/border).
+    bounds: Bounds<Pixels>,
     /// Window x of the text's start (after scrolling).
     text_x: f32,
     scroll: f32,
     /// False when the field shows its placeholder.
     is_text: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BeforeKey {
+    frame_id: FrameId,
+    region: (u32, u32, u32, u32),
+    rotation: u8,
+    flip: bool,
+    angle_bits: u32,
+}
+
+/// Precomputed histogram normalisations so `paint()` never allocates or sorts.
+#[derive(Clone)]
+struct HistogramCache {
+    rgb_max: f32,
+    lum: [f32; 256],
+    lum_max: f32,
+}
+
+impl Default for HistogramCache {
+    fn default() -> Self {
+        Self { rgb_max: 1.0, lum: [0.0; 256], lum_max: 1.0 }
+    }
+}
+
+impl HistogramCache {
+    fn from_histogram(hist: &[[u32; 256]; 3]) -> Self {
+        let mut bins = [0u32; 3 * 254];
+        for c in 0..3 {
+            bins[c * 254..(c + 1) * 254].copy_from_slice(&hist[c][1..255]);
+        }
+        bins.sort_unstable();
+        let rgb_max = (bins[bins.len() * 97 / 100] as f32 * 1.15).max(1.0);
+
+        let mut lum = [0f32; 256];
+        for i in 0..256 {
+            lum[i] = 0.2126 * hist[0][i] as f32 + 0.7152 * hist[1][i] as f32 + 0.0722 * hist[2][i] as f32;
+        }
+        let mut sorted = [0f32; 254];
+        sorted.copy_from_slice(&lum[1..255]);
+        sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+        let lum_max = (sorted[sorted.len() * 97 / 100] * 1.15).max(1.0);
+        Self { rgb_max, lum, lum_max }
+    }
 }
 
 /// Element geometry captured during paint, used to map mouse positions.
@@ -131,12 +178,14 @@ enum ExportKind {
 
 pub struct FrontierApp {
     frames: Vec<Frame>,
+    frame_idx: HashMap<FrameId, usize>,
     current: usize,
     preview: Option<Arc<RenderImage>>,
     before: Option<Arc<RenderImage>>,
-    before_key: Option<(usize, (u32, u32, u32, u32), u8, bool)>,
+    before_key: Option<BeforeKey>,
     show_before: bool,
     histogram: [[u32; 256]; 3],
+    hist_cache: HistogramCache,
     drag: Option<Drag>,
     layout: Rc<RefCell<Layout>>,
     tool: Tool,
@@ -148,7 +197,6 @@ pub struct FrontierApp {
     editing: Option<(Field, TextEdit)>,
     /// Sidebar sections folded closed (remembered between launches).
     collapsed: HashSet<&'static str>,
-    pending_profile: Option<String>,
     model: Strip,
     selected: Vec<FrameId>,
     anchor: Option<FrameId>,
@@ -175,6 +223,9 @@ pub struct FrontierApp {
     /// Crop when the current straighten gesture started; the fitted crop is
     /// always derived from it, so scrubbing back towards 0° restores it.
     angle_origin: Option<CropRect>,
+    /// Remembered briefly across a mouse-up so double-clicking the Straighten
+    /// slider restores the pre-click crop instead of keeping click 1's shrink.
+    last_angle_origin: Option<(Instant, CropRect)>,
     /// Catalogue file this session was opened from / last saved to.
     catalog_path: Option<PathBuf>,
     /// Bumped when the session is replaced, so stale background loads stop.
@@ -185,12 +236,14 @@ impl FrontierApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             frames: Vec::new(),
+            frame_idx: HashMap::new(),
             current: 0,
             preview: None,
             before: None,
             before_key: None,
             show_before: false,
             histogram: [[0; 256]; 3],
+            hist_cache: HistogramCache::default(),
             drag: None,
             layout: Rc::new(RefCell::new(Layout::default())),
             tool: Tool::None,
@@ -201,7 +254,6 @@ impl FrontierApp {
             builtin: builtin_profiles(),
             editing: None,
             collapsed: load_collapsed(),
-            pending_profile: None,
             model: Strip::default(),
             selected: Vec::new(),
             anchor: None,
@@ -224,6 +276,7 @@ impl FrontierApp {
             leveling: false,
             horizon: None,
             angle_origin: None,
+            last_angle_origin: None,
             catalog_path: None,
             session_gen: 0,
         }
@@ -394,7 +447,13 @@ impl FrontierApp {
                 let look = look.clone();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { state::load_data(&p2).map(|d| Frame::new(p2.clone(), d, look)) })
+                    .spawn(async move {
+                        state::load_data(&p2).map(|d| {
+                            let mut frame = Frame::new(p2.clone(), d, look);
+                            let _ = frame.render_thumb();
+                            frame
+                        })
+                    })
                     .await;
                 let ok = this
                     .update(cx, |this, cx| {
@@ -403,10 +462,7 @@ impl FrontierApp {
                         }
                         this.loading -= 1;
                         match res {
-                            Ok(mut frame) => {
-                                if let Some(old) = frame.render_thumb() {
-                                    this.pending_drop.push(old);
-                                }
+                            Ok(frame) => {
                                 let first = this.frames.is_empty();
                                 let id = this.add_frame(frame, roll);
                                 if first {
@@ -457,6 +513,10 @@ impl FrontierApp {
             self.anchor = Some(id);
         }
         self.tool = Tool::None;
+        self.leveling = false;
+        self.horizon = None;
+        self.angle_origin = None;
+        self.last_angle_origin = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.refresh(true);
@@ -475,6 +535,8 @@ impl FrontierApp {
         let t0 = Instant::now();
         if analysis_may_change {
             frame.update_analysis();
+        } else {
+            frame.ensure_oriented();
         }
         let proxy = frame.proxy.clone();
         let region = if tool == Tool::Crop {
@@ -483,8 +545,9 @@ impl FrontierApp {
             frame.params.crop.to_pixels(proxy.width, proxy.height)
         };
         let pipe = Pipeline::new(&frame.params.look, &frame.analysis);
-        let buf = pipe.render_bgra8(&proxy, region);
-        self.histogram = pipeline::histogram_bgra(&buf);
+        let (buf, hist) = pipe.render_bgra8_with_histogram(&proxy, region);
+        self.histogram = hist;
+        self.hist_cache = HistogramCache::from_histogram(&hist);
         let img = state::bgra_to_render_image(buf, region.2, region.3);
         if let Some(old) = self.preview.replace(img) {
             self.pending_drop.push(old);
@@ -506,7 +569,13 @@ impl FrontierApp {
         } else {
             frame.params.crop.to_pixels(proxy.width, proxy.height)
         };
-        let key = (cur, region, frame.params.rotation, frame.params.flip);
+        let key = BeforeKey {
+            frame_id: frame.id,
+            region,
+            rotation: frame.params.rotation,
+            flip: frame.params.flip,
+            angle_bits: frame.params.angle.to_bits(),
+        };
         if self.before_key == Some(key) && self.before.is_some() {
             return;
         }
@@ -767,7 +836,15 @@ impl FrontierApp {
 
     fn begin_slider(&mut self, id: SliderId, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         if ev.click_count >= 2 {
-            // Double-click: reset to default.
+            // Double-click: reset to default. For Straighten, restore the crop
+            // saved before click 1 so click 1's temporary shrink doesn't stick.
+            if id == SliderId::Angle {
+                if let Some((at, orig)) = self.last_angle_origin.take() {
+                    if at.elapsed().as_millis() < 700 {
+                        self.angle_origin = Some(orig);
+                    }
+                }
+            }
             self.set_slider(id, id.spec().default, cx);
             self.drag = None;
             self.end_gesture(cx);
@@ -777,7 +854,9 @@ impl FrontierApp {
             self.snapshot();
         }
         if id == SliderId::Angle {
-            self.angle_origin = self.frame().map(|f| f.params.crop);
+            let orig = self.frame().map(|f| f.params.crop);
+            self.angle_origin = orig;
+            self.last_angle_origin = orig.map(|c| (Instant::now(), c));
         }
         self.drag = Some(Drag::Slider(id));
         self.drag_slider(id, ev.position, cx);
@@ -803,7 +882,8 @@ impl FrontierApp {
             return;
         }
         if id == SliderId::Angle {
-            self.set_angle(v, cx);
+            let dragging = matches!(self.drag, Some(Drag::Slider(SliderId::Angle)));
+            self.set_angle(v, !dragging, cx);
             return;
         }
         let Some(fr) = self.frame_mut() else { return };
@@ -818,16 +898,16 @@ impl FrontierApp {
     }
 
     /// Straighten the current photo, keeping the crop inside the picture.
-    fn set_angle(&mut self, v: f32, cx: &mut Context<Self>) {
+    fn set_angle(&mut self, v: f32, recompute_analysis: bool, cx: &mut Context<Self>) {
         let origin = self.angle_origin;
         let Some(fr) = self.frame_mut() else { return };
         let v = v.clamp(-45.0, 45.0);
-        if (fr.params.angle - v).abs() < 1e-6 {
+        if (fr.params.angle - v).abs() < 1e-6 && origin.is_none() {
             return;
         }
         fr.params.angle = v;
         fr.params.crop = engine::fit_crop(origin.unwrap_or(fr.params.crop), v, fr.proxy.width, fr.proxy.height);
-        self.refresh(true);
+        self.refresh(recompute_analysis);
         cx.notify();
     }
 
@@ -861,7 +941,7 @@ impl FrontierApp {
         }
         self.snapshot();
         self.angle_origin = None;
-        self.set_angle(target, cx);
+        self.set_angle(target, true, cx);
         self.commit_thumb();
         self.set_status(format!("Straightened to {}", SliderId::Angle.format(target)));
         cx.notify();
@@ -880,17 +960,38 @@ impl FrontierApp {
     }
 
     fn end_gesture(&mut self, cx: &mut Context<Self>) {
-        self.angle_origin = None;
+        let was_angle = self.angle_origin.take().is_some();
+        if was_angle {
+            self.refresh(true);
+        }
         self.commit_thumb();
         cx.notify();
+    }
+
+    fn finish_drag(&mut self, d: Drag, cx: &mut Context<Self>) {
+        match d {
+            Drag::Crop { .. } => {
+                if let Some(fr) = self.frame_mut() {
+                    fr.params.crop = engine::fit_crop(fr.params.crop.normalized(), fr.params.angle, fr.proxy.width, fr.proxy.height);
+                }
+                self.refresh(true);
+                self.commit_thumb();
+                cx.notify();
+            }
+            Drag::Horizon { .. } => self.finish_horizon(cx),
+            Drag::Pan { .. } => cx.notify(),
+            Drag::TextSelect(_) => {}
+            _ => self.end_gesture(cx),
+        }
     }
 
     fn on_window_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.last_mouse = ev.position;
         let Some(drag) = self.drag else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
-            self.end_gesture(cx);
+            if let Some(d) = self.drag.take() {
+                self.finish_drag(d, cx);
+            }
             return;
         }
         match drag {
@@ -914,18 +1015,7 @@ impl FrontierApp {
 
     fn on_window_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some(d) = self.drag.take() {
-            match d {
-                Drag::Crop { .. } => {
-                    if let Some(fr) = self.frame_mut() {
-                        fr.params.crop = engine::fit_crop(fr.params.crop.normalized(), fr.params.angle, fr.proxy.width, fr.proxy.height);
-                    }
-                    cx.notify();
-                }
-                Drag::Horizon { .. } => self.finish_horizon(cx),
-                Drag::Pan { .. } => cx.notify(),
-                Drag::TextSelect(_) => {}
-                _ => self.end_gesture(cx),
-            }
+            self.finish_drag(d, cx);
         }
     }
 
@@ -1109,11 +1199,24 @@ impl FrontierApp {
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.frames.is_empty() {
+            return;
+        }
         let precise = matches!(ev.delta, gpui::ScrollDelta::Pixels(_));
         let d = ev.delta.pixel_delta(px(16.0));
-        // Mouse wheels and ⌘/Ctrl-scroll (also Windows touchpad pinch) zoom;
-        // two-finger trackpad scrolling moves the image around the canvas.
-        if ev.modifiers.platform || ev.modifiers.control || !precise {
+        // On Windows, GPUI emits WM_MOUSEWHEEL as ScrollDelta::Lines where
+        // positive y = wheel up / touchpad pinch-out (zoom in), and horizontal
+        // / Shift+wheel puts the delta in x. On macOS, precise trackpad deltas
+        // pan unless ⌘/Ctrl is held, and negative y zooms in.
+        if cfg!(target_os = "windows") {
+            if f(d.y).abs() > 1e-4 {
+                let factor = (1.0 + f(d.y) * 0.004).clamp(0.8, 1.25);
+                self.zoom_at(self.zoom * factor, ev.position);
+            } else if f(d.x).abs() > 1e-4 {
+                self.pan.0 += f(d.x);
+                self.clamp_pan();
+            }
+        } else if ev.modifiers.platform || ev.modifiers.control || !precise {
             let factor = (1.0 - f(d.y) * 0.004).clamp(0.8, 1.25);
             self.zoom_at(self.zoom * factor, ev.position);
         } else {
@@ -1354,7 +1457,8 @@ impl FrontierApp {
 
     /// A collapsible sidebar section. Click the header to fold it;
     /// ⌥/Alt-click keeps only this one open (like Lightroom's solo mode).
-    fn section(&self, title: &'static str, body: impl IntoElement, cx: &mut Context<Self>) -> gpui::Div {
+    /// Takes a closure so collapsed sections don't build unused element trees.
+    fn section<E: IntoElement>(&self, title: &'static str, body: impl FnOnce(&mut Context<Self>) -> E, cx: &mut Context<Self>) -> gpui::Div {
         let open = !self.collapsed.contains(title);
         div()
             .flex()
@@ -1375,6 +1479,7 @@ impl FrontierApp {
                     .child(div().text_size(px(10.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(title.to_uppercase()))
                     .child(div().text_size(px(9.0)).child(if open { "\u{25BC}" } else { "\u{25C0}" }))
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        this.commit_field();
                         if ev.modifiers().alt {
                             let solo = SECTIONS.iter().all(|s| *s == title || this.collapsed.contains(s)) && !this.collapsed.contains(title);
                             this.collapsed = if solo { HashSet::new() } else { SECTIONS.iter().copied().filter(|s| *s != title).collect() };
@@ -1385,7 +1490,7 @@ impl FrontierApp {
                         cx.notify();
                     })),
             )
-            .when(open, |d| d.child(div().px(px(16.0)).pb(px(16.0)).child(body)))
+            .when(open, |d| d.child(div().px(px(16.0)).pb(px(16.0)).child(body(cx))))
     }
 
     fn slider(&self, id: SliderId, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1464,6 +1569,7 @@ impl FrontierApp {
 
     fn histogram_view(&self) -> impl IntoElement {
         let hist = self.histogram;
+        let max = self.hist_cache.rgb_max;
         let ms = self.render_ms;
         div()
             .h(px(92.0))
@@ -1476,26 +1582,19 @@ impl FrontierApp {
                 canvas(
                     |_, _, _| {},
                     move |b, _, window, _| {
-                        // log-ish scaling so small peaks stay visible
-                        // Normalise to a high percentile of bin heights so a
-                        // single spike (clipped borders, sky) can't flatten
-                        // the rest of the graph.
-                        let mut bins: Vec<u32> = (0..3).flat_map(|c| hist[c][1..255].iter().copied()).collect();
-                        bins.sort_unstable();
-                        let max = (bins[bins.len() * 97 / 100] as f32 * 1.15).max(1.0);
                         let colors = [0xff5a4f, 0x58d06a, 0x4f8cff];
-                        for c in 0..3 {
+                        let (x0, y0, w, h) = (f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height));
+                        for (c, &hex) in colors.iter().enumerate() {
                             let mut pb = PathBuilder::fill();
-                            let (x0, y0, w, h) = (f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height));
                             pb.move_to(point(px(x0), px(y0 + h)));
-                            for i in 0..256 {
-                                let v = (hist[c][i] as f32 / max).sqrt().min(1.0);
+                            for (i, &count) in hist[c].iter().enumerate() {
+                                let v = (count as f32 / max).sqrt().min(1.0);
                                 pb.line_to(point(px(x0 + i as f32 / 255.0 * w), px(y0 + h - v * (h - 6.0))));
                             }
                             pb.line_to(point(px(x0 + w), px(y0 + h)));
                             pb.close();
                             if let Ok(path) = pb.build() {
-                                let mut col = hsla(colors[c]);
+                                let mut col = hsla(hex);
                                 col.a = 0.38;
                                 window.paint_path(path, col);
                             }
@@ -1520,7 +1619,8 @@ impl FrontierApp {
         let layout = self.layout.clone();
         let ch = self.curve_channel;
         let curves = self.frame().map(|f| f.params.look.curves.clone()).unwrap_or_default();
-        let hist = self.histogram;
+        let lum = self.hist_cache.lum;
+        let max = self.hist_cache.lum_max;
         let color = match ch {
             CurveChannel::Rgb => 0xe8e6e3,
             CurveChannel::Red => 0xff6b5e,
@@ -1550,16 +1650,10 @@ impl FrontierApp {
                     },
                     move |_, b, window, _| {
                         let (x0, y0, w, h) = (f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height));
-                        // luminance histogram backdrop
-                        let lum: Vec<f32> = (0..256)
-                            .map(|i| 0.2126 * hist[0][i] as f32 + 0.7152 * hist[1][i] as f32 + 0.0722 * hist[2][i] as f32)
-                            .collect();
-                        let mut sorted = lum[1..255].to_vec();
-                        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        let max = (sorted[sorted.len() * 97 / 100] * 1.15).max(1.0);
+                        // luminance histogram backdrop (precomputed in refresh)
                         let mut pb = PathBuilder::fill();
                         pb.move_to(point(px(x0), px(y0 + h)));
-                        for (i, v) in lum.iter().enumerate() {
+                        for (i, &v) in lum.iter().enumerate() {
                             let v = (v / max).sqrt().min(1.0);
                             pb.line_to(point(px(x0 + i as f32 / 255.0 * w), px(y0 + h - v * h * 0.9)));
                         }
@@ -1666,8 +1760,16 @@ impl FrontierApp {
                         layout.borrow_mut().fit = Some((center, (iw * fit, ih * fit)));
                         let scale = fit * zoom;
                         let (w, h) = (iw * scale, ih * scale);
-                        let cxp = f(center.x) + pan.0;
-                        let cyp = f(center.y) + pan.1;
+                        // Clamp pan against current viewer bounds so resizing
+                        // smaller never strands the image off-screen.
+                        let keep: f32 = 80.0;
+                        let (left, right) = (f(center.x) - f(bounds.origin.x), f(bounds.origin.x) + f(bounds.size.width) - f(center.x));
+                        let (top, bottom) = (f(center.y) - f(bounds.origin.y), f(bounds.origin.y) + f(bounds.size.height) - f(center.y));
+                        let lim = |lo: f32, hi: f32, half: f32| (-(lo + half - keep.min(half * 2.0)).max(0.0), (hi + half - keep.min(half * 2.0)).max(0.0));
+                        let (x0l, x1l) = lim(left, right, w / 2.0);
+                        let (y0l, y1l) = lim(top, bottom, h / 2.0);
+                        let cxp = f(center.x) + pan.0.clamp(x0l, x1l);
+                        let cyp = f(center.y) + pan.1.clamp(y0l, y1l);
                         let rect = Bounds::new(point(px(cxp - w / 2.0), px(cyp - h / 2.0)), size(px(w), px(h)));
                         layout.borrow_mut().image_rect = Some(rect);
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1858,7 +1960,7 @@ impl FrontierApp {
                         if this.frame().is_some_and(|f| f.params.angle != 0.0) {
                             this.snapshot();
                             this.angle_origin = None;
-                            this.set_angle(0.0, cx);
+                            this.set_angle(0.0, true, cx);
                             this.commit_thumb();
                         }
                     }))),
@@ -1945,13 +2047,8 @@ impl FrontierApp {
         self.rotate_frames(&ids, dir, cx);
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = self.frame().map(|f| f.params.look.clone()).unwrap_or_default();
-        let params = self.frame().map(|f| f.params.clone()).unwrap_or_default();
-        let has = !self.frames.is_empty();
-        let batch = self.targets().len();
-
-        let film = section_body()
+    fn sidebar_film(&self, look: &LookParams, params: &EditParams, cx: &mut Context<Self>) -> gpui::Div {
+        section_body()
             .child(self.segmented(
                 "film",
                 &FilmType::ALL.map(|f| (f, f.label())),
@@ -2012,18 +2109,27 @@ impl FrontierApp {
                     .gap(px(12.0))
                     .child(div().flex_1().child(self.slider(SliderId::ClipBlack, look.clip_black, cx)))
                     .child(div().flex_1().child(self.slider(SliderId::ClipWhite, look.clip_white, cx))),
-            );
+            )
+    }
 
+    fn sidebar_light(&self, look: &LookParams, cx: &mut Context<Self>) -> gpui::Div {
         let mut light = section_body();
         for id in SliderId::LIGHT {
-            light = light.child(self.slider(id, id.get(&look), cx));
+            light = light.child(self.slider(id, id.get(look), cx));
         }
+        light
+    }
+
+    fn sidebar_color(&self, look: &LookParams, cx: &mut Context<Self>) -> gpui::Div {
         let mut color = section_body();
         for id in SliderId::COLOR {
-            color = color.child(self.slider(id, id.get(&look), cx));
+            color = color.child(self.slider(id, id.get(look), cx));
         }
+        color
+    }
 
-        let curve = section_body()
+    fn sidebar_curve(&self, cx: &mut Context<Self>) -> gpui::Div {
+        section_body()
             .child(
                 div()
                     .flex()
@@ -2045,9 +2151,10 @@ impl FrontierApp {
                     }))),
             )
             .child(self.curve_view(cx))
-            .child(div().text_size(px(10.5)).text_color(t::text_faint()).child("Click to add · drag to move · double-click to remove"));
+            .child(div().text_size(px(10.5)).text_color(t::text_faint()).child("Click to add · drag to move · double-click to remove"))
+    }
 
-        // Profiles
+    fn sidebar_profiles(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut profiles = section_body();
         let mut list = div().flex().flex_col().gap(px(1.0));
         for (i, p) in self.builtin.iter().enumerate() {
@@ -2105,9 +2212,8 @@ impl FrontierApp {
             );
         }
         profiles = profiles.child(list);
-        profiles = if self.editing.as_ref().is_some_and(|e| e.0 == Field::ProfileName) {
-            profiles
-                .child(self.text_field("profile-name", Field::ProfileName, "Profile name — Enter to save", cx))
+        if self.editing.as_ref().is_some_and(|e| e.0 == Field::ProfileName) {
+            profiles.child(self.text_field("profile-name", Field::ProfileName, "Profile name — Enter to save", cx))
         } else {
             profiles.child(
                 div()
@@ -2127,9 +2233,11 @@ impl FrontierApp {
                         cx.reveal_path(&dir);
                     })),
             )
-        };
+        }
+    }
 
-        let export = section_body()
+    fn sidebar_export(&self, cx: &mut Context<Self>) -> gpui::Div {
+        section_body()
             .child(self.segmented(
                 "fmt",
                 &[(ExportKind::Jpeg, "JPEG"), (ExportKind::Tiff8, "TIFF 8"), (ExportKind::Tiff16, "TIFF 16")],
@@ -2163,7 +2271,14 @@ impl FrontierApp {
                     ((c.x1 - c.x0) * w as f32).round(),
                     ((c.y1 - c.y0) * h as f32).round()
                 )))
-            });
+            })
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = self.frame().map(|f| f.params.look.clone()).unwrap_or_default();
+        let params = self.frame().map(|f| f.params.clone()).unwrap_or_default();
+        let has = !self.frames.is_empty();
+        let batch = self.targets().len();
 
         let scroll = div()
             .id("sidebar-scroll")
@@ -2209,13 +2324,15 @@ impl FrontierApp {
                     ),
                 )
             })
-            .when_some(self.roll_panel(cx), |d, panel| d.child(self.section("Roll", panel, cx)))
-            .child(self.section("Film", film, cx))
-            .child(self.section("Light", light, cx))
-            .child(self.section("Color", color, cx))
-            .child(self.section("Curve", curve, cx))
-            .child(self.section("Profiles", profiles, cx))
-            .child(self.section("Export", export, cx))
+            .when(self.active_roll().is_some(), |d| {
+                d.child(self.section("Roll", |cx| self.roll_panel(cx).unwrap_or_else(section_body), cx))
+            })
+            .child(self.section("Film", |cx| self.sidebar_film(&look, &params, cx), cx))
+            .child(self.section("Light", |cx| self.sidebar_light(&look, cx), cx))
+            .child(self.section("Color", |cx| self.sidebar_color(&look, cx), cx))
+            .child(self.section("Curve", |cx| self.sidebar_curve(cx), cx))
+            .child(self.section("Profiles", |cx| self.sidebar_profiles(cx), cx))
+            .child(self.section("Export", |cx| self.sidebar_export(cx), cx))
             .child(div().h(px(24.0)));
 
         // The histogram stays pinned above the scrolling adjustments, so it
@@ -2257,6 +2374,9 @@ impl FrontierApp {
                 }
             })
             .unwrap_or_default();
+        // Leave a 4 px strip along the top edge on Windows (when unmaximized)
+        // so GPUI's HTTOP resize hit-test isn't shadowed by WindowControlArea.
+        let win_resize_inset = cfg!(target_os = "windows") && !window.is_maximized();
         div()
             .id("topbar")
             .h(px(42.0))
@@ -2271,6 +2391,7 @@ impl FrontierApp {
             .border_color(t::border())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
@@ -2288,28 +2409,37 @@ impl FrontierApp {
             )
             .child(
                 div()
-                    .id("titledrag")
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(t::text_muted())
-                    .child(title)
-                    // Only the empty title area moves the window, so buttons
-                    // keep receiving their clicks.
-                    .map(drag_area),
+                    .when(win_resize_inset, |d| d.pt(px(4.0)))
+                    .child(
+                        div()
+                            .id("titledrag")
+                            .size_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(t::text_muted())
+                            .child(title)
+                            // Only the empty title area moves the window, so buttons
+                            // keep receiving their clicks.
+                            .map(drag_area),
+                    ),
             )
-            .child(button("open", "Open", false).on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))))
+            .child(button("open", "Open", false).flex_none().on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))))
             .when(!self.frames.is_empty(), |d| {
-                d.child(button("save", "Save", false).on_click(cx.listener(|this, _, _, cx| this.save_catalogue(false, cx))))
+                d.child(button("save", "Save", false).flex_none().on_click(cx.listener(|this, _, _, cx| this.save_catalogue(false, cx))))
             })
             .when(self.frames.len() > 1, |d| {
-                d.child(button("sync", "Sync all", false).on_click(cx.listener(|this, _, _, cx| this.sync_all(cx))))
+                d.child(button("sync", "Sync all", false).flex_none().on_click(cx.listener(|this, _, _, cx| this.sync_all(cx))))
             })
-            .child(button("undo", "Undo", false).on_click(cx.listener(|this, _, _, cx| this.undo(cx))))
-            .child(primary_button("export-top", "Export").on_click(cx.listener(|this, _, _, cx| this.export_current(cx))))
+            .child(button("undo", "Undo", false).flex_none().on_click(cx.listener(|this, _, _, cx| this.undo(cx))))
+            .child(primary_button("export-top", "Export").flex_none().on_click(cx.listener(|this, _, _, cx| this.export_current(cx))))
             .when(cfg!(target_os = "windows"), |d| d.child(caption_buttons(window)))
     }
 }
@@ -2339,7 +2469,8 @@ fn drag_area(d: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
 fn caption_buttons(window: &Window) -> impl IntoElement {
     use gpui::WindowControlArea as A;
     // Segoe MDL2 Assets (Windows 10 and 11) glyphs.
-    let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
+    let maximized = window.is_maximized();
+    let max_glyph = if maximized { "\u{E923}" } else { "\u{E922}" };
     let btn = |id: &'static str, glyph: &'static str, area: A, close: bool| {
         div()
             .id(id)
@@ -2356,8 +2487,10 @@ fn caption_buttons(window: &Window) -> impl IntoElement {
             .child(glyph)
     };
     div()
+        .flex_none()
         .flex()
         .h_full()
+        .when(!maximized, |d| d.pt(px(4.0)))
         .ml(px(4.0))
         .mr(px(-10.0))
         .child(btn("win-min", "\u{E921}", A::Min, false))
@@ -2378,6 +2511,7 @@ impl Render for FrontierApp {
         let entity: Entity<Self> = cx.entity();
         let weak = entity.downgrade();
         let weak2 = weak.clone();
+        let weak3 = weak.clone();
         div()
             .id("root")
             .key_context("FrontierScan")
@@ -2388,25 +2522,58 @@ impl Render for FrontierApp {
             .text_color(t::text())
             .font_family(t::FONT)
             .on_key_down(cx.listener(Self::on_key))
-            .on_action(cx.listener(|this, _: &Open, _, cx| this.prompt_open(cx)))
-            .on_action(cx.listener(|this, _: &Export, _, cx| this.export_current(cx)))
+            .on_action(cx.listener(|this, _: &Open, _, cx| {
+                if this.editing.is_none() {
+                    this.prompt_open(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Export, _, cx| {
+                if this.editing.is_none() {
+                    this.export_current(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveCatalogue, _, cx| this.save_catalogue(false, cx)))
             .on_action(cx.listener(|this, _: &SaveCatalogueAs, _, cx| this.save_catalogue(true, cx)))
-            .on_action(cx.listener(|this, _: &ExportAll, _, cx| this.export_all(cx)))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
-            .on_action(cx.listener(|this, _: &SyncAll, _, cx| this.sync_all(cx)))
+            .on_action(cx.listener(|this, _: &ExportAll, _, cx| {
+                if this.editing.is_none() {
+                    this.export_all(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                if this.editing.is_none() {
+                    this.undo(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| {
+                if this.editing.is_none() {
+                    this.redo(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SyncAll, _, cx| {
+                if this.editing.is_none() {
+                    this.sync_all(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CopySettings, _, cx| {
+                if this.editing.is_some() {
+                    return;
+                }
                 this.clipboard = this.frame().map(|f| f.params.look.clone());
                 this.set_status("Settings copied");
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &PasteSettings, _, cx| {
+                if this.editing.is_some() {
+                    return;
+                }
                 if let Some(l) = this.clipboard.clone() {
                     this.edit(cx, |p| p.look = l);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleBefore, _, cx| {
+                if this.editing.is_some() {
+                    return;
+                }
                 this.show_before = !this.show_before;
                 if this.show_before {
                     this.update_before();
@@ -2414,22 +2581,43 @@ impl Render for FrontierApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                let c = this.layout.borrow().viewer.map(|v| v.center()).unwrap_or_default();
+                if this.editing.is_some() || this.frames.is_empty() {
+                    return;
+                }
+                let l = this.layout.borrow();
+                let c = l.fit.map(|(c, _)| c).or_else(|| l.viewer.map(|v| v.center())).unwrap_or_default();
+                drop(l);
                 this.zoom_at(this.zoom * 1.5, c);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                let c = this.layout.borrow().viewer.map(|v| v.center()).unwrap_or_default();
+                if this.editing.is_some() || this.frames.is_empty() {
+                    return;
+                }
+                let l = this.layout.borrow();
+                let c = l.fit.map(|(c, _)| c).or_else(|| l.viewer.map(|v| v.center())).unwrap_or_default();
+                drop(l);
                 this.zoom_at(this.zoom / 1.5, c);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| {
+                if this.editing.is_some() || this.frames.is_empty() {
+                    return;
+                }
                 this.zoom = 1.0;
                 this.pan = (0.0, 0.0);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
-            .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
+            .on_action(cx.listener(|this, _: &RotateLeft, _, cx| {
+                if this.editing.is_none() {
+                    this.rotate(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RotateRight, _, cx| {
+                if this.editing.is_none() {
+                    this.rotate(1, cx);
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.open_paths(paths.paths().to_vec(), cx)))
             // Keyboard focus lives on an invisible zero-size child: key events
             // and actions still bubble to this root (its ancestor), but GPUI's
@@ -2437,11 +2625,31 @@ impl Render for FrontierApp {
             // every mouse-down as handled, and on Windows that swallows clicks
             // on the caption buttons, the drag area and the resize borders.
             .child(div().absolute().size_0().track_focus(&self.focus))
-            // Window-level drag tracking (works even when the cursor leaves the control).
+            // Window-level drag tracking & click-outside-to-commit for text fields.
             .child(
                 canvas(
                     |_, _, _| {},
                     move |_, _, window, _| {
+                        let w3 = weak3.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                w3.update(cx, |this, cx| {
+                                    if let Some((field, _)) = this.editing {
+                                        let inside = this
+                                            .layout
+                                            .borrow()
+                                            .fields
+                                            .get(&field)
+                                            .is_some_and(|g| g.bounds.contains(&ev.position));
+                                        if !inside {
+                                            this.commit_field();
+                                            cx.notify();
+                                        }
+                                    }
+                                })
+                                .ok();
+                            }
+                        });
                         let w1 = weak.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble {

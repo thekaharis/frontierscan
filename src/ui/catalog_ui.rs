@@ -49,6 +49,7 @@ impl FrontierApp {
 
     /// ⌘S / Ctrl+S: write to the current catalogue file, or ask where on first save.
     pub(super) fn save_catalogue(&mut self, save_as: bool, cx: &mut Context<Self>) {
+        self.commit_field();
         let cat = match self.to_catalogue() {
             Ok(c) => c,
             Err(e) => {
@@ -65,8 +66,8 @@ impl FrontierApp {
         let dir = self.catalog_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(|| cat.root.clone());
         let stem = self
             .catalogue_name()
-            .or_else(|| (self.model.rolls.len() == 1).then(|| self.model.rolls[0].name.clone()))
-            .or_else(|| cat.root.file_name().map(|n| n.to_string_lossy().to_string()))
+            .or_else(|| (self.model.rolls.len() == 1).then(|| sanitize_filename(&self.model.rolls[0].name)))
+            .or_else(|| cat.root.file_name().map(|n| sanitize_filename(&n.to_string_lossy())))
             .unwrap_or_else(|| "Catalogue".into());
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.{}", catalog::EXTENSION)));
         cx.spawn(async move |this, cx| {
@@ -179,7 +180,13 @@ impl FrontierApp {
                 let p2 = p.clone();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { state::load_data(&p2).map(|d| Frame::restore(p2.clone(), d, params)) })
+                    .spawn(async move {
+                        state::load_data(&p2).map(|d| {
+                            let mut frame = Frame::restore(p2.clone(), d, params);
+                            let _ = frame.render_thumb();
+                            frame
+                        })
+                    })
                     .await;
                 let alive = this
                     .update(cx, |this, cx| {
@@ -188,10 +195,7 @@ impl FrontierApp {
                         }
                         this.loading = this.loading.saturating_sub(1);
                         match res {
-                            Ok(mut frame) => {
-                                if let Some(old) = frame.render_thumb() {
-                                    this.pending_drop.push(old);
-                                }
+                            Ok(frame) => {
                                 let first = this.frames.is_empty();
                                 let id = this.add_frame(frame, roll);
                                 if let Some(i) = top {
@@ -231,6 +235,7 @@ impl FrontierApp {
         self.pending_drop.extend(self.preview.take());
         self.pending_drop.extend(self.before.take());
         self.frames.clear();
+        self.frame_idx.clear();
         self.model = Strip::default();
         self.selected.clear();
         self.anchor = None;
@@ -238,10 +243,17 @@ impl FrontierApp {
         self.drop_target = None;
         self.thumbs_dirty.clear();
         self.editing = None;
+        self.layout.borrow_mut().fields.clear();
         self.current = 0;
         self.before_key = None;
         self.show_before = false;
+        self.histogram = [[0; 256]; 3];
+        self.hist_cache = HistogramCache::default();
         self.tool = Tool::None;
+        self.leveling = false;
+        self.horizon = None;
+        self.angle_origin = None;
+        self.last_angle_origin = None;
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.loading = 0;
