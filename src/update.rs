@@ -1,11 +1,12 @@
 //! In-app updates from GitHub releases.
 //!
-//! The newest release is looked up through the GitHub API. On macOS (and other
-//! Unix systems) the release's source is downloaded and built locally — with
-//! the same `scripts/bundle-macos.sh` that makes the app bundle — and the new
-//! build replaces the running copy. Windows builds need the MSVC toolchain and
-//! the Windows SDK, so there the release's prebuilt installer (or portable zip)
-//! is used instead.
+//! The newest release is looked up through the GitHub API. On Apple Silicon
+//! Macs the release's prebuilt app (`*-macos-arm64.zip`) replaces the running
+//! copy. Without one (Intel Macs, other Unix systems, older releases) the
+//! release's source is downloaded and built locally, with the same
+//! `scripts/bundle-macos.sh` that makes the app bundle. Windows uses the
+//! release's installer (or portable zip), since building there needs the MSVC
+//! toolchain and the Windows SDK.
 //!
 //! The repository is public, so no login is needed. A GitHub token is still
 //! sent when one is available (`FRONTIERSCAN_GITHUB_TOKEN`, `GH_TOKEN`,
@@ -283,8 +284,81 @@ pub fn prepare(release: &Release, cancel: &Cancel, mut progress: impl FnMut(Stri
     res
 }
 
+/// Release asset with the prebuilt macOS app (Apple Silicon), made by
+/// `.github/workflows/macos.yml`.
+const MAC_ASSET_SUFFIX: &str = "-macos-arm64.zip";
+
+/// Whether updating to `release` downloads a ready-made build (true) or
+/// builds it from source (false). `FRONTIERSCAN_UPDATE_FROM_SOURCE=1`
+/// forces a source build on macOS.
+pub fn uses_prebuilt(release: &Release) -> bool {
+    cfg!(windows) || prebuilt_mac_asset(release).is_some()
+}
+
+fn prebuilt_mac_asset(release: &Release) -> Option<&Asset> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) || std::env::var_os("FRONTIERSCAN_UPDATE_FROM_SOURCE").is_some() {
+        return None;
+    }
+    release.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(MAC_ASSET_SUFFIX))
+}
+
 #[cfg(not(windows))]
 fn prepare_platform(release: &Release, dir: &Path, job: &mut Job) -> Result<Prepared> {
+    if let Some(asset) = prebuilt_mac_asset(release) {
+        match install_prebuilt_mac(asset, dir, job) {
+            Ok(p) => return Ok(p),
+            Err(e) if is_cancelled(&e) => return Err(e),
+            Err(e) => {
+                let _ = writeln!(job.log, "!! prebuilt app failed: {e:#}");
+                if find_tool("cargo").is_none() {
+                    return Err(e);
+                }
+                job.step("Download failed, building from source instead");
+            }
+        }
+    }
+    build_from_source(release, dir, job)
+}
+
+/// Download the release's prebuilt `frontierscan.app` and swap it in.
+#[cfg(not(windows))]
+fn install_prebuilt_mac(asset: &Asset, dir: &Path, job: &mut Job) -> Result<Prepared> {
+    job.step("Downloading");
+    let archive = dir.join(&asset.name);
+    job.download(&asset.url, "application/octet-stream", &archive)?;
+    job.step("Unpacking");
+    let unpacked = dir.join("unpacked");
+    let _ = std::fs::remove_dir_all(&unpacked);
+    std::fs::create_dir_all(&unpacked)?;
+    let mut ditto = Command::new("/usr/bin/ditto");
+    ditto.args(["-x", "-k"]).arg(&archive).arg(&unpacked);
+    job.run(ditto, "unpacking", |_, _| {})?;
+    let _ = std::fs::remove_file(&archive);
+    let built = unpacked.join("frontierscan.app");
+    if !built.join("Contents").join("MacOS").join("frontierscan").is_file() {
+        bail!("{} holds no frontierscan.app", asset.name);
+    }
+    // curl downloads carry no quarantine flag, but clear it in case, so
+    // Gatekeeper doesn't stop the ad-hoc signed app on its first start.
+    let _ = Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&built).status();
+    job.step("Installing");
+    let target = mac_install_target()?;
+    replace_path(&built, &target, job)?;
+    let _ = std::fs::remove_dir_all(&unpacked);
+    job.step("Ready");
+    Ok(Prepared::Installed { app: target })
+}
+
+/// The running app bundle, or `~/Applications/frontierscan.app` for a dev build.
+#[cfg(not(windows))]
+fn mac_install_target() -> Result<PathBuf> {
+    running_bundle()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Applications").join("frontierscan.app")))
+        .ok_or_else(|| anyhow!("no place to install the app"))
+}
+
+#[cfg(not(windows))]
+fn build_from_source(release: &Release, dir: &Path, job: &mut Job) -> Result<Prepared> {
     let cargo = find_tool("cargo").ok_or_else(|| {
         anyhow!("building the update needs Rust (rustup.rs) and the Xcode Command Line Tools (xcode-select --install)")
     })?;
@@ -357,9 +431,7 @@ fn prepare_platform(release: &Release, dir: &Path, job: &mut Job) -> Result<Prep
         if !built.is_dir() {
             bail!("the build didn't produce {}", built.display());
         }
-        let target = running_bundle()
-            .or_else(|| dirs::home_dir().map(|h| h.join("Applications").join("frontierscan.app")))
-            .ok_or_else(|| anyhow!("no place to install the app"))?;
+        let target = mac_install_target()?;
         replace_path(&built, &target, job)?;
         target
     } else {
