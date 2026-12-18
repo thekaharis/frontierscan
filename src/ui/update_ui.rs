@@ -203,7 +203,7 @@ impl FrontierApp {
                 format!("frontierscan {} is available", r.tag_name),
                 format!(
                     "You have {current}. {}",
-                    if cfg!(windows) {
+                    if update::uses_prebuilt(r) {
                         "It downloads in the background while you keep working."
                     } else {
                         "It's downloaded and built in the background while you keep working."

@@ -19,12 +19,12 @@ The app bundle includes an icon rendered from [`assets/icon.svg`](assets/icon.sv
 
 The app checks GitHub for a newer release a few seconds after launch and every six hours after that (*frontierscan → Check for Updates…* checks right away). When one is out, a slim bar along the bottom of the window says *Update available*. Click it for *Update Now*, *What's New* or *Later* (Later hides the bar until a newer release, or until you check by hand):
 
-- **macOS:** the release's source is downloaded and built with `scripts/bundle-macos.sh`, and the new `frontierscan.app` replaces the running one (or goes to `~/Applications` when you started a dev build). This needs Rust and the Command Line Tools. The source and its build folders stay in `~/Library/Caches/FrontierScan/updates`, so later updates only recompile what changed. When the build is done, the bar says *Restart to update*.
+- **macOS:** on Apple Silicon the release's prebuilt `frontierscan.app` is downloaded and replaces the running one (or goes to `~/Applications` when you started a dev build). Intel Macs, or releases without a macOS build, download the source and build it with `scripts/bundle-macos.sh`, which needs Rust and the Command Line Tools; the source and its build folders stay in `~/Library/Caches/FrontierScan/updates`, so later updates only recompile what changed (`FRONTIERSCAN_UPDATE_FROM_SOURCE=1` forces this). When it's done, the bar says *Restart to update*.
 - **Windows:** building needs the Windows SDK, so the release's prebuilt files are used: the installer when frontierscan was installed with it, otherwise the portable zip, whose `.exe` files are swapped in place.
 
 The check needs no login. When a GitHub token is around (the GitHub CLI's login, or `GITHUB_TOKEN`, `GH_TOKEN` or `FRONTIERSCAN_GITHUB_TOKEN`), it's used for a higher API rate limit. `FRONTIERSCAN_NO_UPDATE_CHECK=1` turns the automatic check off. If an update fails, *Show log* reveals `update.log`.
 
-**Releasing:** bump `version` in `Cargo.toml`, commit, then tag `v<version>` and publish a GitHub release for that tag. The Windows workflow attaches its builds to the release (and fails if the tag and version disagree).
+**Releasing:** bump `version` in `Cargo.toml`, commit, then push the tag `v<version>`. The macOS and Windows workflows create the GitHub release and attach their builds (and fail if the tag and version disagree).
 
 ## How the inversion works
 
