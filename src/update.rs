@@ -7,9 +7,10 @@
 //! the Windows SDK, so there the release's prebuilt installer (or portable zip)
 //! is used instead.
 //!
-//! The repository is private, so requests carry a GitHub token when one is
-//! available: `FRONTIERSCAN_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or
-//! else the GitHub CLI's login (`gh auth token`). Network access goes through
+//! The repository is public, so no login is needed. A GitHub token is still
+//! sent when one is available (`FRONTIERSCAN_GITHUB_TOKEN`, `GH_TOKEN`,
+//! `GITHUB_TOKEN`, or the GitHub CLI's login): it raises the API rate limit
+//! and keeps updates working for a private fork. Network access goes through
 //! the system `curl`, so the app needs no TLS stack of its own.
 //!
 //! Environment overrides: `FRONTIERSCAN_UPDATE_REPO=owner/name` points at
@@ -112,11 +113,9 @@ pub fn latest_release() -> Result<Option<Release>> {
     let (status, body) = curl_get(&url, token.as_deref())?;
     match status {
         200 => Ok(Some(serde_json::from_slice(&body).context("unexpected reply from GitHub")?)),
-        // "Not Found" is also what a private repository looks like without access.
-        404 if token.is_some() => Ok(None),
-        404 | 401 => bail!(
-            "no access to {repo} on GitHub. Sign in with the GitHub CLI (gh auth login) or set GITHUB_TOKEN"
-        ),
+        // No release yet. (A private repository without access looks the same.)
+        404 => Ok(None),
+        401 => bail!("GitHub rejected the token for {repo}. Check GITHUB_TOKEN or sign in again (gh auth login)"),
         403 | 429 => bail!("GitHub refused the request (rate limit?), try again later"),
         s => bail!("GitHub answered HTTP {s}"),
     }
