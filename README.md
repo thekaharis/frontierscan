@@ -15,6 +15,17 @@ scripts/bundle-macos.sh --install         # …and copy to ~/Applications
 
 The app bundle includes an icon rendered from [`assets/icon.svg`](assets/icon.svg) (via `tools/icongen`, a small resvg-based helper) and an ad-hoc signature. It registers as an *alternate* editor for JPEG, TIFF, PNG and camera RAW files, and for folders, so it shows up in Finder's "Open With" without taking over your defaults. Files dropped on the Dock icon open too.
 
+## Updates
+
+The app checks GitHub for a newer release a few seconds after launch and every six hours after that (*frontierscan → Check for Updates…* checks right away). When one is out, a slim bar along the bottom of the window says *Update available*. Click it for *Update Now*, *What's New* or *Later* (Later hides the bar until a newer release, or until you check by hand):
+
+- **macOS:** the release's source is downloaded and built with `scripts/bundle-macos.sh`, and the new `frontierscan.app` replaces the running one (or goes to `~/Applications` when you started a dev build). This needs Rust and the Command Line Tools. The source and its build folders stay in `~/Library/Caches/FrontierScan/updates`, so later updates only recompile what changed. When the build is done, the bar says *Restart to update*.
+- **Windows:** building needs the Windows SDK, so the release's prebuilt files are used: the installer when frontierscan was installed with it, otherwise the portable zip, whose `.exe` files are swapped in place.
+
+The repository is private, so the check needs a GitHub login: the GitHub CLI's (`gh auth login`) or a token in `GITHUB_TOKEN`, `GH_TOKEN` or `FRONTIERSCAN_GITHUB_TOKEN`. `FRONTIERSCAN_NO_UPDATE_CHECK=1` turns the automatic check off. If an update fails, *Show log* reveals `update.log`.
+
+**Releasing:** bump `version` in `Cargo.toml`, commit, then tag `v<version>` and publish a GitHub release for that tag. The Windows workflow attaches its builds to the release (and fails if the tag and version disagree).
+
 ## How the inversion works
 
 The model is the same one an enlarger and RA-4 paper implement (see `src/engine/pipeline.rs`).
@@ -47,6 +58,7 @@ The preview works on a 2400 px proxy that is decoded once per frame. Exports re-
 - **Color:** Temperature, Tint, Hue, Saturation.
 - **Curve:** RGB plus per-channel. Click to add a point, drag to move it, double-click or right-click to remove it.
 - **Profiles:** 18 built-in looks (neutral, warm, soft/faded, crisp/vivid, cinematic, four B&W), plus your own. *Save current…* stores the look as JSON in `~/Library/Application Support/FrontierScan/profiles`.
+- **Crop & straighten:** with the crop tool active, a floating bar offers a *Straighten* slider (±45° in 0.05° steps) and *Level horizon*. With Level horizon on, draw a line along the horizon or a vertical edge, and the photo rotates so that line becomes exactly level or plumb. While straightening, the thirds turn into a dashed 3×3 grid. The crop is always kept inside the rotated picture (same aspect ratio, as large as fits); scrubbing the slider back towards 0° restores it. *0°* resets the angle.
 - **Viewer toolbar:** Before (the raw negative), Crop with handles and rule of thirds, Auto crop, rotate, flip, *Film base* picker, *Neutral* white-balance picker, Fit/zoom.
 - **Filmstrip and rolls:**
   - Drag photos to reorder them. Drag them into or out of roll folders, or drag a folder to move the whole roll.
@@ -56,7 +68,11 @@ The preview works on a 2400 px proxy that is decoded once per frame. Exports re-
 - **Session-wide:** *Sync all*, copy/paste settings, *Export all*.
 - **Catalogues (`.fscat`):** ⌘S saves the session (every photo's settings, the rolls with their film metadata, and the strip order) as a small JSON file. It holds no image data. Images are stored as paths relative to one root folder, which is the deepest folder that contains all of them. Opening a catalogue (⌘O, Finder, or drag & drop) replaces the current session. If the images aren't at the saved location, the app explains which are missing and offers *Locate Folder…*. The folder you pick must contain every referenced file under the same name and subfolder. Picking the folder it was moved *into* also works. If only some photos are missing, *Open Without Them* is offered too. After relocating, ⌘S stores the new location.
 
-Double-click a slider to reset it. Pinch on the trackpad or Cmd-scroll to zoom toward the cursor. Double-click the image to toggle 250% zoom; drag to pan.
+Double-click a slider to reset it. Pinch on the trackpad, Cmd/Ctrl-scroll or use the mouse wheel to zoom toward the cursor, from 20% up to 800%; the viewer is an open canvas, so drag or two-finger scroll to move the image anywhere. At 100% the whole image fits above the floating toolbars. Double-click the image to toggle between Fit and 250%.
+
+The histogram stays pinned at the top of the sidebar while the adjustments scroll beneath it. Click a section header (Roll, Film, Light, Color, Curve, Profiles, Export) to fold it; Alt/⌥-click to keep only that section open. Folded sections are remembered between launches.
+
+Roll text fields work like normal text boxes: click to place the caret, drag or Shift-click to select, double-click for a word, triple-click for everything, with copy, cut and paste.
 
 | key | action |
 |---|---|
@@ -66,6 +82,7 @@ Double-click a slider to reset it. Pinch on the trackpad or Cmd-scroll to zoom t
 | ⇧⌘C / ⇧⌘V / ⇧⌘S | copy / paste / sync settings |
 | `\` | before / after |
 | C, B, W | crop, film-base picker, neutral picker |
+| L | level horizon (draw a line), Esc cancels |
 | ← → | previous / next frame |
 | ⌘[ ⌘] | rotate |
 | ⌘= ⌘- ⌘0 | zoom in / out / fit |

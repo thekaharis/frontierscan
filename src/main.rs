@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI apps (no console window behind them).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use frontierscan::ui::app::*;
 use gpui::{
     point, px, size, App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -41,26 +44,45 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         cx.bind_keys([
-            KeyBinding::new("cmd-o", Open, None),
-            KeyBinding::new("cmd-e", Export, None),
-            KeyBinding::new("cmd-s", SaveCatalogue, None),
-            KeyBinding::new("cmd-alt-s", SaveCatalogueAs, None),
-            KeyBinding::new("cmd-shift-e", ExportAll, None),
-            KeyBinding::new("cmd-z", Undo, None),
-            KeyBinding::new("cmd-shift-z", Redo, None),
-            KeyBinding::new("cmd-shift-c", CopySettings, None),
-            KeyBinding::new("cmd-shift-v", PasteSettings, None),
-            KeyBinding::new("cmd-shift-s", SyncAll, None),
-            KeyBinding::new("cmd-=", ZoomIn, None),
-            KeyBinding::new("cmd--", ZoomOut, None),
-            KeyBinding::new("cmd-0", ZoomFit, None),
-            KeyBinding::new("cmd-[", RotateLeft, None),
-            KeyBinding::new("cmd-]", RotateRight, None),
+            KeyBinding::new("secondary-o", Open, None),
+            KeyBinding::new("secondary-e", Export, None),
+            KeyBinding::new("secondary-s", SaveCatalogue, None),
+            KeyBinding::new("secondary-alt-s", SaveCatalogueAs, None),
+            KeyBinding::new("secondary-shift-e", ExportAll, None),
+            KeyBinding::new("secondary-z", Undo, None),
+            KeyBinding::new("secondary-shift-z", Redo, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-y", Redo, None),
+            KeyBinding::new("secondary-shift-c", CopySettings, None),
+            KeyBinding::new("secondary-shift-v", PasteSettings, None),
+            KeyBinding::new("secondary-shift-s", SyncAll, None),
+            KeyBinding::new("secondary-=", ZoomIn, None),
+            KeyBinding::new("secondary--", ZoomOut, None),
+            KeyBinding::new("secondary-0", ZoomFit, None),
+            KeyBinding::new("secondary-[", RotateLeft, None),
+            KeyBinding::new("secondary-]", RotateRight, None),
+            #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(quit);
+        // Windows/Linux convention: closing the window ends the app (on macOS
+        // the app stays in the Dock, like other document apps).
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.set_menus(vec![
-            Menu { name: "frontierscan".into(), items: vec![MenuItem::action("Quit frontierscan", Quit)] },
+            Menu {
+                name: "frontierscan".into(),
+                items: vec![
+                    MenuItem::action("Check for Updates…", CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit frontierscan", Quit),
+                ],
+            },
             Menu {
                 name: "File".into(),
                 items: vec![
@@ -119,6 +141,7 @@ fn main() {
                     app.set_window(handle);
                     app.start_pinch(cx);
                     app.listen_for_opened_files(open_rx, cx);
+                    app.start_update_checks(cx);
                     if !initial.is_empty() {
                         app.open_paths(initial, cx);
                     }

@@ -37,8 +37,7 @@ fn main() -> anyhow::Result<()> {
         let t_proxy = t0.elapsed();
         let mut params = params.clone();
         if autocrop {
-            let a0 = engine::analysis_for(&proxy, &params);
-            params.crop = engine::pipeline::detect_frame(&proxy, &a0);
+            params.crop = engine::pipeline::detect_frame(&proxy, &params.look);
             println!("  crop {:?}", params.crop);
         }
         let analysis = engine::analysis_for(&proxy, &params);
@@ -47,7 +46,7 @@ fn main() -> anyhow::Result<()> {
             // Render every built-in profile into one labelled-by-order grid.
             let small = engine::decode::downscale(&proxy, 420);
             let small = engine::orient(&small, if small.height > small.width { 3 } else { 0 }, false);
-            let crop = engine::pipeline::detect_frame(&small, &engine::analysis_for(&small, &params));
+            let crop = engine::pipeline::detect_frame(&small, &params.look);
             let region = crop.to_pixels(small.width, small.height);
             let profiles = builtin_profiles();
             let cols = 6u32;

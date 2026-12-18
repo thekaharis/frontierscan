@@ -77,7 +77,13 @@ impl Catalogue {
         let root = common_root(&paths);
         let rel = |f: &mut FrameEntry| -> Result<()> {
             let p = PathBuf::from(&f.file);
-            let r = p.strip_prefix(&root).with_context(|| format!("{} is outside {}", p.display(), root.display()))?;
+            let r = p.strip_prefix(&root).with_context(|| {
+                format!(
+                    "{} is outside {} (all photos in a catalogue must be on the same drive)",
+                    p.display(),
+                    root.display()
+                )
+            })?;
             f.file = to_portable(r);
             Ok(())
         };
@@ -137,7 +143,12 @@ impl Catalogue {
         }
         for f in cat.frames() {
             let rel = Path::new(&f.file);
-            if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+            if rel.is_absolute()
+                || rel.has_root()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
                 bail!("{} contains an invalid image path: {}", path.display(), f.file);
             }
         }

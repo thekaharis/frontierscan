@@ -125,3 +125,189 @@ fn default_look_is_warm_for_colour_and_neutral_for_bw() {
     let (r, g, b) = mid(&LookParams { film: FilmType::BwNegative, ..LookParams::default() });
     assert!((r - b).abs() < 200 && (r - g).abs() < 200, "B&W must stay neutral");
 }
+
+/// Camera-scan layout: a wide opaque holder around the frame (here 15% on
+/// one side), a thin clear rebate, then the picture. Auto-crop must land on
+/// the picture even though the holder covers a large part of the scan.
+#[test]
+fn autocrop_finds_frame_inside_wide_holder() {
+    use frontierscan::engine::{decode::LinearImage, params::LookParams, pipeline::detect_frame};
+    let (w, h) = (1200usize, 800usize);
+    let (fx0, fy0, fx1, fy1) = (190usize, 100usize, 1150usize, 710usize); // picture
+    let reb = 14;
+    let base = [52000u16, 30000, 16000]; // orange film base (thinnest)
+    let mut data = vec![0u16; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x >= fx0 && x < fx1 && y >= fy0 && y < fy1;
+            let in_film = x + reb >= fx0 && x < fx1 + reb && y + reb >= fy0 && y < fy1 + reb;
+            let px = if inside {
+                // a textured negative: densities between base+0.3 and base+1.8
+                let t = ((x * 7 + y * 13) % 97) as f32 / 97.0 * 0.5 + (x as f32 / w as f32) * 0.5;
+                let d = 0.3 + 1.5 * t;
+                base.map(|b| (b as f32 * 10f32.powf(-d)) as u16)
+            } else if in_film {
+                base
+            } else {
+                base.map(|b| (b as f32 * 0.01) as u16 + 80) // opaque holder
+            };
+            data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&px);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let c = detect_frame(&img, &LookParams::default());
+    let near = |found: f32, truth: f32, inward: f32| {
+        let d = (found - truth) * inward; // >0 means inside the picture
+        (-0.002..0.02).contains(&d)
+    };
+    assert!(near(c.x0, fx0 as f32 / w as f32, 1.0), "left {c:?}");
+    assert!(near(c.x1, fx1 as f32 / w as f32, -1.0), "right {c:?}");
+    assert!(near(c.y0, fy0 as f32 / h as f32, 1.0), "top {c:?}");
+    assert!(near(c.y1, fy1 as f32 / h as f32, -1.0), "bottom {c:?}");
+}
+
+/// A line tilted 5° clockwise on screen (descending to the right) becomes
+/// level when straightened by −5° — the correction "Level horizon" applies.
+#[test]
+fn straighten_levels_a_tilted_line() {
+    let (w, h) = (600usize, 400usize);
+    let tilt = 5f32.to_radians().tan();
+    let mut data = vec![60000u16; w * h * 3];
+    for x in 0..w {
+        let y = (h as f32 / 2.0 + (x as f32 - w as f32 / 2.0) * tilt).round() as usize;
+        for dy in 0..3 {
+            let i = ((y + dy - 1) * w + x) * 3;
+            data[i..i + 3].copy_from_slice(&[1000; 3]);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let line_row = |img: &LinearImage, x: usize| (0..h).min_by_key(|&y| img.data[(y * w + x) * 3]).unwrap() as i32;
+    assert!(line_row(&img, 450) - line_row(&img, 150) > 20, "test line should be tilted");
+    let level = engine::straighten(&img, -5.0);
+    assert!((line_row(&level, 450) - line_row(&level, 150)).abs() <= 1, "line not level after straightening");
+}
+
+/// The fitted crop lies inside the rotated picture, keeps its aspect ratio,
+/// and returns to the original crop at 0°.
+#[test]
+fn fit_crop_stays_inside_rotated_picture() {
+    let (w, h) = (3000u32, 2000u32);
+    for deg in [-30.0f32, -7.5, 2.0, 12.0, 45.0] {
+        let c = engine::fit_crop(CropRect::default(), deg, w, h);
+        let (s, co) = deg.to_radians().sin_cos();
+        for (nx, ny) in [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)] {
+            let (qx, qy) = ((nx - 0.5) * w as f32, (ny - 0.5) * h as f32);
+            let (sx, sy) = (co * qx + s * qy, -s * qx + co * qy);
+            assert!(sx.abs() <= w as f32 / 2.0 && sy.abs() <= h as f32 / 2.0, "corner outside at {deg}°: {c:?}");
+        }
+        let aspect = (c.x1 - c.x0) * w as f32 / ((c.y1 - c.y0) * h as f32);
+        assert!((aspect - 1.5).abs() < 0.01, "aspect changed at {deg}°");
+        // and it's the largest such crop (within 1%)
+        let grown = CropRect { x0: c.x0 - 0.005, y0: c.y0 - 0.005, x1: c.x1 + 0.005, y1: c.y1 + 0.005 };
+        assert_ne!(engine::fit_crop(grown, deg, w, h), grown);
+    }
+    let off = CropRect { x0: 0.6, y0: 0.1, x1: 0.95, y1: 0.4 };
+    assert_eq!(engine::fit_crop(off, 0.0, w, h), off);
+}
+
+/// A borderless photo with a dark shadow band at 20–30% from an edge (darker
+/// than the centre's shadows) must NOT be chopped by auto-crop.
+#[test]
+fn autocrop_does_not_chop_borderless_photo_with_interior_shadow_band() {
+    let (w, h) = (800usize, 600usize);
+    let base = [52000u16, 30000, 16000];
+    let mut data = vec![0u16; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let px = if (120..180).contains(&y) {
+                // thin/clear band at 20–30% from the top, but outer 0..20% is normal picture
+                base
+            } else {
+                let t = ((x * 7 + y * 13) % 97) as f32 / 97.0 * 0.5 + 0.25;
+                let d = 0.4 + 1.2 * t;
+                base.map(|b| (b as f32 * 10f32.powf(-d)) as u16)
+            };
+            data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&px);
+        }
+    }
+    let img = LinearImage { width: w as u32, height: h as u32, data };
+    let c = detect_frame(&img, &LookParams::default());
+    assert!(c.is_full(), "borderless photo should not be cropped: {c:?}");
+}
+
+/// Single-pass rotate180 and rotate270 match repeated rotate90, and
+/// straighten_region matches cropping after full straighten.
+#[test]
+fn fast_geometry_matches_reference() {
+    use frontierscan::engine::decode::{rotate180, rotate270, rotate90};
+    let img = synthetic_negative();
+    let r2_ref = rotate90(&rotate90(&img));
+    let r2_fast = rotate180(&img);
+    assert_eq!((r2_fast.width, r2_fast.height), (r2_ref.width, r2_ref.height));
+    assert_eq!(r2_fast.data, r2_ref.data);
+
+    let r3_ref = rotate90(&r2_ref);
+    let r3_fast = rotate270(&img);
+    assert_eq!((r3_fast.width, r3_fast.height), (r3_ref.width, r3_ref.height));
+    assert_eq!(r3_fast.data, r3_ref.data);
+
+    let full = engine::straighten(&img, 7.25);
+    let reg = (40, 10, 150, 40);
+    let sub = engine::straighten_region(&img, 7.25, reg);
+    assert_eq!((sub.width, sub.height), (reg.2, reg.3));
+    for y in 0..reg.3 as usize {
+        let a = &sub.data[y * reg.2 as usize * 3..(y + 1) * reg.2 as usize * 3];
+        let b_start = ((reg.1 as usize + y) * full.width as usize + reg.0 as usize) * 3;
+        let b = &full.data[b_start..b_start + reg.2 as usize * 3];
+        assert_eq!(a, b, "row {y} mismatch");
+    }
+}
+
+/// Fused BGRA+histogram matches the two-pass path, and lightweight thumb
+/// pipeline matches the full LUT pipeline within 1 code value.
+#[test]
+fn fused_histogram_and_thumb_pipeline_match_full() {
+    let img = synthetic_negative();
+    let look = LookParams::default();
+    let a = analyze(&img, &CropRect::default(), &look, None);
+    let full = Pipeline::new(&look, &a);
+    let region = (0, 0, img.width, img.height);
+    let buf_ref = full.render_bgra8(&img, region);
+    let hist_ref = histogram_bgra(&buf_ref);
+    let (buf_fused, hist_fused) = full.render_bgra8_with_histogram(&img, region);
+    assert_eq!(buf_fused, buf_ref);
+    assert_eq!(hist_fused, hist_ref);
+
+    let thumb = Pipeline::for_thumb(&look, &a);
+    let buf_thumb = thumb.render_bgra8(&img, region);
+    let max_diff = buf_thumb
+        .iter()
+        .zip(&buf_ref)
+        .map(|(&a, &b)| (a as i32 - b as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(max_diff <= 1, "thumb pipeline drifted by {max_diff}");
+}
+
+/// Typed LookParams::propagate_diff copies only changed fields and preserves
+/// untouched curve channels on other frames.
+#[test]
+fn propagate_diff_preserves_other_curve_channels() {
+    let before = LookParams::default();
+    let mut after = before.clone();
+    after.exposure = 0.75;
+    after.curves.r.points = vec![(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)];
+
+    let mut target = LookParams { temperature: -20.0, ..Default::default() };
+    target.curves.b.points = vec![(0.0, 0.05), (0.5, 0.45), (1.0, 1.0)];
+
+    assert!(LookParams::propagate_diff(&before, &after, &mut target));
+    assert_eq!(target.exposure, 0.75);
+    assert_eq!(target.temperature, -20.0, "untouched slider must stay");
+    assert_eq!(target.curves.r.points, after.curves.r.points);
+    assert_eq!(
+        target.curves.b.points,
+        vec![(0.0, 0.05), (0.5, 0.45), (1.0, 1.0)],
+        "untouched curve channel must stay"
+    );
+}

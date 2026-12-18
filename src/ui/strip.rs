@@ -11,9 +11,43 @@ pub use crate::ui::strip_model::*;
 /// Payload while dragging in the strip.
 #[derive(Clone, Debug)]
 pub struct StripDrag {
-    pub frames: Vec<FrameId>,
+    pub frames: Arc<Vec<FrameId>>,
     pub roll: Option<RollId>,
+    /// The thumbnail the drag started on (for frame drags).
+    pub origin: Option<FrameId>,
     pub label: String,
+}
+
+/// Sanitize a user-supplied name for use as a directory or file stem on both
+/// macOS and Windows (strips invalid path chars, trailing dots/spaces, and
+/// Windows reserved device names).
+pub(super) fn sanitize_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = s.trim().trim_end_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        return "Roll".to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub struct DragPreview {
@@ -36,7 +70,7 @@ impl Render for DragPreview {
 }
 
 /// Editable single-line text fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     ProfileName,
     RollName(RollId),
@@ -56,7 +90,15 @@ impl FrontierApp {
     // ───────────────────────────── queries ─────────────────────────────
 
     pub(super) fn idx_of(&self, id: FrameId) -> Option<usize> {
-        self.frames.iter().position(|f| f.id == id)
+        self.frame_idx.get(&id).copied()
+    }
+
+    pub(super) fn rebuild_frame_idx(&mut self) {
+        self.frame_idx.clear();
+        self.frame_idx.reserve(self.frames.len());
+        for (i, f) in self.frames.iter().enumerate() {
+            self.frame_idx.insert(f.id, i);
+        }
     }
 
     pub(super) fn current_id(&self) -> Option<FrameId> {
@@ -116,21 +158,38 @@ impl FrontierApp {
     pub(super) fn add_frame(&mut self, mut frame: Frame, roll: Option<RollId>) -> FrameId {
         let id = self.model.new_id();
         frame.id = id;
+        let idx = self.frames.len();
         self.frames.push(frame);
+        self.frame_idx.insert(id, idx);
         self.model.push_frame(id, roll);
         id
     }
 
-
-
-
-    pub(super) fn perform_drop(&mut self, drag: &StripDrag, cx: &mut Context<Self>) {
-        // No hovered target means the drag never left its origin (e.g. a
-        // click that jittered past GPUI's 2 px drag threshold): do nothing.
-        let Some(target) = self.drop_target.take() else { return };
+    pub(super) fn perform_drop(&mut self, drag: &StripDrag, mods: gpui::Modifiers, cx: &mut Context<Self>) {
+        let target = self.drop_target.take();
+        // GPUI starts a drag after only 2 px of movement, so a slightly shaky
+        // click arrives here as a drag that ends where it began — and the
+        // click itself never fires. Treat it as the click it was meant to be;
+        // otherwise the previous selection (e.g. a whole roll) would stay
+        // active and the next edit or rotation would hit every photo in it.
+        if self.model.drop_lands_on_itself(&drag.frames, drag.origin, drag.roll, target) {
+            match (drag.roll, drag.origin) {
+                (Some(r), _) => self.click_roll(r, cx),
+                (None, Some(id)) => self.click_thumb(id, mods, cx),
+                _ => {}
+            }
+            return;
+        }
+        let Some(target) = target else { return };
         if let Some(rid) = drag.roll {
             self.model.move_roll(rid, target);
         } else {
+            if let DropTarget::IntoRoll(r) = target {
+                if !drag.frames.is_empty() && drag.frames.iter().all(|&f| self.roll_of(f) == Some(r)) {
+                    cx.notify();
+                    return;
+                }
+            }
             let into = match target {
                 DropTarget::IntoRoll(r) => self.roll(r).map(|r| r.name.clone()),
                 _ => None,
@@ -176,18 +235,34 @@ impl FrontierApp {
                 true
             }
         });
+        self.rebuild_frame_idx();
         self.pending_drop.extend(removed);
         self.selected.retain(|f| !ids.contains(f));
         match next.and_then(|n| self.idx_of(n)) {
             Some(i) => {
                 self.current = i;
                 self.selected = vec![self.frames[i].id];
+                self.leveling = false;
+                self.horizon = None;
+                self.angle_origin = None;
                 self.refresh(true);
             }
             None => {
                 self.current = 0;
+                self.roll_focus = None;
+                self.tool = Tool::None;
+                self.leveling = false;
+                self.horizon = None;
+                self.angle_origin = None;
+                self.last_angle_origin = None;
+                self.before_key = None;
+                self.histogram = [[0; 256]; 3];
+                self.hist_cache = HistogramCache::default();
                 if let Some(p) = self.preview.take() {
                     self.pending_drop.push(p);
+                }
+                if let Some(b) = self.before.take() {
+                    self.pending_drop.push(b);
                 }
             }
         }
@@ -215,7 +290,7 @@ impl FrontierApp {
             if let (Some(a), Some(b)) = (a, b) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 let range: Vec<FrameId> = vis[lo..=hi].to_vec();
-                if mods.platform {
+                if mods.secondary() {
                     for f in range {
                         if !self.selected.contains(&f) {
                             self.selected.push(f);
@@ -303,7 +378,8 @@ impl FrontierApp {
 
     /// Copy what changed on the current frame (look, film base, roll lock)
     /// onto the other targets, field by field — so batch-editing Exposure
-    /// doesn't overwrite each frame's individual Temperature.
+    /// doesn't overwrite each frame's individual Temperature (or other curve
+    /// channels).
     pub(super) fn propagate(&mut self, before: &EditParams) {
         let targets = self.targets();
         if targets.len() < 2 {
@@ -312,15 +388,10 @@ impl FrontierApp {
         let Some(cur) = self.frame() else { return };
         let after = cur.params.clone();
         let cur_id = cur.id;
-        let b = serde_json::to_value(&before.look).unwrap_or_default();
-        let a = serde_json::to_value(&after.look).unwrap_or_default();
-        let changed: Vec<(String, serde_json::Value)> = a
-            .as_object()
-            .map(|o| o.iter().filter(|(k, v)| b.get(k.as_str()) != Some(v)).map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
+        let look_changed = before.look != after.look;
         let base_changed = before.film_base != after.film_base;
         let lock_changed = before.locked_analysis != after.locked_analysis;
-        if changed.is_empty() && !base_changed && !lock_changed {
+        if !look_changed && !base_changed && !lock_changed {
             return;
         }
         for id in targets {
@@ -329,16 +400,8 @@ impl FrontierApp {
             }
             let Some(i) = self.idx_of(id) else { continue };
             let fr = &mut self.frames[i];
-            if !changed.is_empty() {
-                let mut o = serde_json::to_value(&fr.params.look).unwrap_or_default();
-                if let Some(map) = o.as_object_mut() {
-                    for (k, v) in &changed {
-                        map.insert(k.clone(), v.clone());
-                    }
-                }
-                if let Ok(l) = serde_json::from_value(o) {
-                    fr.params.look = l;
-                }
+            if look_changed {
+                LookParams::propagate_diff(&before.look, &after.look, &mut fr.params.look);
             }
             if base_changed {
                 fr.params.film_base = after.film_base;
@@ -368,13 +431,17 @@ impl FrontierApp {
                 p.crop = CropRect { x0: c.y0, y0: 1.0 - c.x1, x1: c.y1, y1: 1.0 - c.x0 };
             }
             if Some(id) != cur {
-                self.thumbs_dirty.insert(id);
+                // Analysis is invariant under 90° turns; skip re-orienting the
+                // full 2400 px proxy until the frame is actually selected.
+                if let Some(old) = fr.render_thumb_cached_analysis() {
+                    self.pending_drop.push(old);
+                }
             }
         }
         if cur.is_some_and(|c| ids.contains(&c)) {
             self.refresh(true);
+            self.commit_thumb();
         }
-        self.commit_thumb();
         if ids.len() > 1 {
             self.set_status(format!("Rotated {} photos", ids.len()));
         }
@@ -390,14 +457,23 @@ impl FrontierApp {
             fr.redo.clear();
             let p = &mut fr.params;
             p.flip = !p.flip;
+            // mirroring turns a clockwise straighten into a counter-clockwise one
+            p.angle = -p.angle;
             let c = p.crop;
             p.crop = CropRect { x0: 1.0 - c.x1, x1: 1.0 - c.x0, ..c };
             if Some(id) != cur {
-                self.thumbs_dirty.insert(id);
+                if let Some(old) = fr.render_thumb_cached_analysis() {
+                    self.pending_drop.push(old);
+                }
             }
         }
-        self.refresh(true);
-        self.commit_thumb();
+        if cur.is_some_and(|c| ids.contains(&c)) {
+            self.refresh(true);
+            self.commit_thumb();
+        }
+        if ids.len() > 1 {
+            self.set_status(format!("Flipped {} photos", ids.len()));
+        }
         cx.notify();
     }
 
@@ -426,6 +502,7 @@ impl FrontierApp {
     }
 
     pub(super) fn export_roll(&mut self, rid: RollId, cx: &mut Context<Self>) {
+        self.commit_field();
         let Some(r) = self.roll(rid).cloned() else { return };
         let fmt = self.export_format();
         let jobs: Vec<_> = r
@@ -440,7 +517,7 @@ impl FrontierApp {
         if jobs.is_empty() {
             return;
         }
-        let folder: String = r.name.chars().map(|c| if c == '/' || c == ':' { '-' } else { c }).collect();
+        let folder = sanitize_filename(&r.name);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -464,18 +541,31 @@ impl FrontierApp {
     }
 
     pub(super) fn ungroup_roll(&mut self, rid: RollId, cx: &mut Context<Self>) {
+        self.commit_field();
         self.model.ungroup(rid);
         if self.roll_focus == Some(rid) {
             self.roll_focus = None;
         }
+        let mut l = self.layout.borrow_mut();
+        for f in [Field::RollName(rid), Field::RollFilm(rid), Field::RollIso(rid), Field::RollNotes(rid)] {
+            l.fields.remove(&f);
+        }
         cx.notify();
     }
 
-    pub(super) fn new_roll_from_selection(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn new_roll_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_field();
         let sel = self.selected.clone();
         let rid = self.model.group(&sel, "Roll");
         self.roll_focus = Some(rid);
+        if self.collapsed.remove("Roll") {
+            save_collapsed(&self.collapsed);
+        }
         self.start_field(Field::RollName(rid));
+        if let Some((_, e)) = self.editing.as_mut() {
+            e.select_all();
+        }
+        window.focus(&self.focus);
         cx.notify();
     }
 
@@ -493,19 +583,16 @@ impl FrontierApp {
 
     pub(super) fn start_field(&mut self, f: Field) {
         self.commit_field();
-        self.editing = Some((f, self.field_value(f)));
+        self.editing = Some((f, TextEdit::new(self.field_value(f))));
     }
 
     /// Write the field being edited back to its owner.
     pub(super) fn commit_field(&mut self) {
-        let Some((f, text)) = self.editing.take() else { return };
-        let text = text.trim().to_string();
+        let Some((f, edit)) = self.editing.take() else { return };
+        let text = edit.text.trim().to_string();
         match f {
-            Field::ProfileName => {
-                if !text.is_empty() {
-                    self.pending_profile = Some(text);
-                }
-            }
+            // ProfileName is only saved explicitly on Enter (clicking away cancels).
+            Field::ProfileName => {}
             Field::RollName(r) => {
                 if !text.is_empty() {
                     let name = self.model.unique_roll_name(&text, Some(r));
@@ -533,38 +620,91 @@ impl FrontierApp {
     }
 
     pub(super) fn field_key(&mut self, k: &gpui::Keystroke, cx: &mut Context<Self>) {
-        let Some((field, text)) = self.editing.as_mut() else { return };
+        let Some((field, edit)) = self.editing.as_mut() else { return };
         let field = *field;
+        let m = k.modifiers;
+        // ⌥ jumps by word on macOS, Ctrl elsewhere; ⌘ (Home/End) by line.
+        let word = if cfg!(target_os = "macos") { m.alt } else { m.control };
+        let line = cfg!(target_os = "macos") && m.platform;
+        let digits_only = matches!(field, Field::RollIso(_));
+        let max_len = match field {
+            Field::RollIso(_) => 8usize,
+            Field::RollNotes(_) => 200usize,
+            _ => 64usize,
+        };
+        let room = |e: &TextEdit| max_len.saturating_sub(e.text.chars().count() - e.selected_text().chars().count());
         match k.key.as_str() {
             "enter" => {
-                self.commit_field();
-                if let Some(name) = self.pending_profile.take() {
-                    self.save_profile(name, cx);
+                if field == Field::ProfileName {
+                    if let Some((_, edit)) = self.editing.take() {
+                        let name = edit.text.trim().to_string();
+                        if !name.is_empty() {
+                            self.save_profile(name, cx);
+                        }
+                    }
+                } else {
+                    self.commit_field();
                 }
             }
             "tab" => {
                 self.commit_field();
+                let order = |r| [Field::RollName(r), Field::RollFilm(r), Field::RollIso(r), Field::RollNotes(r)];
                 let next = match field {
-                    Field::RollName(r) => Some(Field::RollFilm(r)),
-                    Field::RollFilm(r) => Some(Field::RollIso(r)),
-                    Field::RollIso(r) => Some(Field::RollNotes(r)),
+                    Field::RollName(r) | Field::RollFilm(r) | Field::RollIso(r) | Field::RollNotes(r) => {
+                        let o = order(r);
+                        let i = o.iter().position(|x| *x == field).unwrap_or(0);
+                        let j = if m.shift { i.checked_sub(1) } else { (i + 1 < o.len()).then_some(i + 1) };
+                        j.map(|j| o[j])
+                    }
                     _ => None,
                 };
                 if let Some(n) = next {
                     self.start_field(n);
+                    if let Some((_, e)) = self.editing.as_mut() {
+                        e.select_all();
+                    }
                 }
             }
             "escape" => self.editing = None,
-            "backspace" => {
-                text.pop();
+            "backspace" if line => {
+                if !edit.has_selection() {
+                    edit.anchor = 0;
+                }
+                edit.insert("");
+            }
+            "backspace" => edit.backspace(word),
+            "delete" => edit.delete(word),
+            "left" if line => edit.set_cursor(0, m.shift),
+            "right" if line => edit.set_cursor(usize::MAX, m.shift),
+            "left" => edit.left(m.shift, word),
+            "right" => edit.right(m.shift, word),
+            "home" | "up" => edit.set_cursor(0, m.shift),
+            "end" | "down" => edit.set_cursor(usize::MAX, m.shift),
+            "a" if m.secondary() => edit.select_all(),
+            "c" | "x" if m.secondary() => {
+                if edit.has_selection() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(edit.selected_text().to_string()));
+                    if k.key == "x" {
+                        edit.insert("");
+                    }
+                }
+            }
+            "v" if m.secondary() => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let t: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !digits_only || c.is_ascii_digit()).collect();
+                    let t: String = t.chars().take(room(edit)).collect();
+                    edit.insert(&t);
+                }
             }
             _ => {
-                if !k.modifiers.platform && !k.modifiers.control {
+                // On Windows, AltGr arrives as Ctrl+Alt; allow printable chars
+                // when both control and alt are set.
+                let altgr = cfg!(target_os = "windows") && m.control && m.alt;
+                if !m.platform && (!m.control || altgr) {
                     if let Some(c) = &k.key_char {
-                        let digits_only = matches!(field, Field::RollIso(_));
-                        let ok = !digits_only || c.chars().all(|c| c.is_ascii_digit());
-                        if ok && text.chars().count() < 48 {
-                            text.push_str(c);
+                        let ok = !c.chars().any(char::is_control) && (!digits_only || c.chars().all(|c| c.is_ascii_digit()));
+                        if ok && room(edit) >= c.chars().count() {
+                            edit.insert(c);
                         }
                     }
                 }
@@ -573,11 +713,64 @@ impl FrontierApp {
         cx.notify();
     }
 
-    /// A click-to-edit text field.
-    pub(super) fn text_field(&self, id: &'static str, f: Field, placeholder: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = self.editing.as_ref().filter(|(ef, _)| *ef == f).map(|(_, t)| t.clone());
-        let value = editing.clone().unwrap_or_else(|| self.field_value(f));
-        let empty = value.is_empty();
+    /// Caret position for a window x coordinate over a field.
+    fn field_index_at(&self, f: Field, x: Pixels) -> usize {
+        let l = self.layout.borrow();
+        match l.fields.get(&f) {
+            Some(g) if g.is_text => g.line.closest_index_for_x(x - px(g.text_x)),
+            _ => 0,
+        }
+    }
+
+    fn field_mouse_down(&mut self, f: Field, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.as_ref().map(|e| e.0) != Some(f) {
+            self.start_field(f);
+        }
+        let at = self.field_index_at(f, ev.position.x);
+        if let Some((_, e)) = self.editing.as_mut() {
+            match ev.click_count {
+                2 => e.select_word(at),
+                n if n >= 3 => e.select_all(),
+                _ => e.set_cursor(at, ev.modifiers.shift),
+            }
+        }
+        if ev.click_count < 2 {
+            self.drag = Some(Drag::TextSelect(f));
+        }
+        window.focus(&self.focus);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Extend the selection while the mouse is held down in a field.
+    pub(super) fn field_drag(&mut self, f: Field, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.field_index_at(f, pos.x);
+        if let Some((ef, e)) = self.editing.as_mut() {
+            if *ef == f && e.cursor != at {
+                e.set_cursor(at, true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// A single-line text box: click to place the caret, drag or
+    /// double-click to select. The placeholder only shows while the field
+    /// is empty and not being edited.
+    pub(super) fn text_field(&self, id: &'static str, field: Field, placeholder: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let edit = self.editing.as_ref().filter(|(ef, _)| *ef == field).map(|(_, e)| e.clone());
+        let editing = edit.is_some();
+        let value = edit.as_ref().map(|e| e.text.clone()).unwrap_or_else(|| self.field_value(field));
+        let is_text = !value.is_empty();
+        // ProfileName only exists while editing, so keep its hint visible while
+        // empty; other fields hide their placeholder once focused.
+        let (shown, color) = match (is_text, editing) {
+            (true, _) => (value, t::text()),
+            (false, false) => (placeholder.to_string(), t::text_faint()),
+            (false, true) if field == Field::ProfileName => (placeholder.to_string(), t::text_faint()),
+            (false, true) => (String::new(), t::text()),
+        };
+        let sel = edit.as_ref().map(|e| (e.selection(), e.cursor));
+        let layout = self.layout.clone();
         div()
             .id(id)
             .flex()
@@ -589,37 +782,71 @@ impl FrontierApp {
             .bg(t::bg())
             .text_size(px(12.0))
             .cursor(CursorStyle::IBeam)
-            .when(editing.is_some(), |d| d.border_color(t::accent()))
-            .when(editing.is_none(), |d| d.border_color(t::border()).hover(|s| s.border_color(t::track())))
+            .when(editing, |d| d.border_color(t::accent()))
+            .when(!editing, |d| d.border_color(t::border()).hover(|s| s.border_color(t::track())))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.field_mouse_down(field, ev, window, cx)))
             .child(
-                div()
-                    .text_color(if empty { t::text_faint() } else { t::text() })
-                    .child(if empty { placeholder.to_string() } else { value }),
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let style = window.text_style();
+                        let font_size = style.font_size.to_pixels(window.rem_size());
+                        let run = gpui::TextRun { len: shown.len(), font: style.font(), color: color.into(), background_color: None, underline: None, strikethrough: None };
+                        let runs = if shown.is_empty() { vec![] } else { vec![run] };
+                        let line = window.text_system().shape_line(shown.into(), font_size, &runs, None);
+                        let (bx, bw) = (f(bounds.origin.x), f(bounds.size.width));
+                        // Scroll just enough to keep the caret in view.
+                        let prev = layout.borrow().fields.get(&field).map_or(0.0, |g| g.scroll);
+                        let caret_x = sel.as_ref().map(|(_, c)| if is_text { f(line.x_for_index(*c)) } else { 0.0 });
+                        let max_scroll = (f(line.width) - bw + 2.0).max(0.0);
+                        let scroll = match caret_x {
+                            Some(cx_) => prev.min(cx_).max(cx_ - bw + 2.0).clamp(0.0, max_scroll),
+                            None => 0.0,
+                        };
+                        let text_x = bx - scroll;
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            if let Some((r, c)) = &sel {
+                                if r.is_empty() || !is_text {
+                                    let x = text_x + if is_text { f(line.x_for_index(*c)) } else { 0.0 };
+                                    let h = (f(font_size) * 1.25).min(f(bounds.size.height));
+                                    let y = f(bounds.origin.y) + (f(bounds.size.height) - h) / 2.0;
+                                    window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y)), size(px(1.0), px(h))), t::accent()));
+                                } else {
+                                    let (x0, x1) = (f(line.x_for_index(r.start)), f(line.x_for_index(r.end)));
+                                    let h = (f(font_size) * 1.4).min(f(bounds.size.height));
+                                    let y = f(bounds.origin.y) + (f(bounds.size.height) - h) / 2.0;
+                                    window.paint_quad(gpui::fill(Bounds::new(point(px(text_x + x0), px(y)), size(px(x1 - x0), px(h))), t::selection()));
+                                }
+                            }
+                            line.paint(point(px(text_x), bounds.origin.y), bounds.size.height, window, cx).ok();
+                        });
+                        // Pad hit box to include the outer 8 px horizontal padding + 1 px border.
+                        let hit_bounds = Bounds::new(
+                            point(bounds.origin.x - px(9.0), bounds.origin.y - px(2.0)),
+                            size(bounds.size.width + px(18.0), bounds.size.height + px(4.0)),
+                        );
+                        layout.borrow_mut().fields.insert(field, FieldGeom { line, bounds: hit_bounds, text_x, scroll, is_text });
+                    },
+                )
+                .flex_1()
+                .h_full(),
             )
-            .when(editing.is_some(), |d| d.child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(t::accent())))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.editing.as_ref().map(|e| e.0) != Some(f) {
-                    this.start_field(f);
-                }
-                window.focus(&this.focus);
-                cx.notify();
-            }))
     }
 
     // ───────────────────────────── rendering ─────────────────────────────
 
-    fn drag_payload(&self, id: FrameId) -> StripDrag {
-        let frames: Vec<FrameId> = if self.selected.contains(&id) && self.selected.len() > 1 {
-            self.order().into_iter().filter(|f| self.selected.contains(f)).collect()
+    fn drag_payload(&self, id: FrameId, selected_set: &HashSet<FrameId>, selected_ordered: &Arc<Vec<FrameId>>) -> StripDrag {
+        let frames: Arc<Vec<FrameId>> = if selected_set.contains(&id) && selected_ordered.len() > 1 {
+            selected_ordered.clone()
         } else {
-            vec![id]
+            Arc::new(vec![id])
         };
         let label = if frames.len() == 1 {
             self.idx_of(id).map(|i| self.frames[i].name.clone()).unwrap_or_default()
         } else {
             format!("{} photos", frames.len())
         };
-        StripDrag { frames, roll: None, label }
+        StripDrag { frames, roll: None, origin: Some(id), label }
     }
 
     fn drag_preview_ctor(&self, cx: &mut Context<Self>) -> impl Fn(&StripDrag, Point<Pixels>, &mut Window, &mut App) -> Entity<DragPreview> + 'static {
@@ -646,11 +873,18 @@ impl FrontierApp {
             .when(active, |d| d.bg(t::accent()))
     }
 
-    fn thumb_el(&self, id: FrameId, in_roll: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn thumb_el(
+        &self,
+        id: FrameId,
+        in_roll: bool,
+        selected_set: &HashSet<FrameId>,
+        selected_ordered: &Arc<Vec<FrameId>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(i) = self.idx_of(id) else { return div().into_any_element() };
         let fr = &self.frames[i];
         let is_cur = i == self.current;
-        let sel = self.selected.contains(&id);
+        let sel = selected_set.contains(&id);
         let thumb = fr.thumb.clone();
         let (tw, th) = thumb
             .as_ref()
@@ -664,7 +898,7 @@ impl FrontierApp {
         let hint = if dragging { self.drop_target } else { None };
         let before = hint == Some(DropTarget::Frame { id, after: false });
         let after = hint == Some(DropTarget::Frame { id, after: true });
-        let payload = self.drag_payload(id);
+        let payload = self.drag_payload(id, selected_set, selected_ordered);
         let ctor = self.drag_preview_ctor(cx);
         let ring: Option<Hsla> = if is_cur {
             Some(t::accent().into())
@@ -733,9 +967,8 @@ impl FrontierApp {
         let into = hint == Some(DropTarget::IntoRoll(rid));
         let before = hint == Some(DropTarget::RollEdge { id: rid, after: false });
         let after_edge = hint == Some(DropTarget::RollEdge { id: rid, after: true });
-        let film = r.film_line();
         let ctor = self.drag_preview_ctor(cx);
-        let payload = StripDrag { frames: Vec::new(), roll: Some(rid), label: r.name.clone() };
+        let payload = StripDrag { frames: Arc::new(Vec::new()), roll: Some(rid), origin: None, label: r.name.clone() };
         let count = r.frames.len();
         let iso = r.iso.trim().to_string();
         let push = r.push;
@@ -812,7 +1045,6 @@ impl FrontierApp {
                                     .child(div().text_size(px(10.0)).text_color(t::text_faint()).child(format!("{count}"))),
                             ),
                     )
-                    .when(film.is_empty(), |d| d)
                     .on_click(cx.listener(move |this, _, _, cx| this.click_roll(rid, cx)))
                     .on_drag(payload, ctor)
                     .on_drag_move::<StripDrag>(cx.listener(move |this, ev: &DragMoveEvent<StripDrag>, _, cx| {
@@ -838,10 +1070,16 @@ impl FrontierApp {
     }
 
     pub(super) fn filmstrip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_set: HashSet<FrameId> = self.selected.iter().copied().collect();
+        let selected_ordered: Arc<Vec<FrameId>> = if selected_set.len() > 1 {
+            Arc::new(self.order().into_iter().filter(|id| selected_set.contains(id)).collect())
+        } else {
+            Arc::new(Vec::new())
+        };
         let mut row = div().flex().items_center().gap(px(GAP)).h_full();
         for it in &self.model.items {
             match *it {
-                StripItem::Frame(id) => row = row.child(self.thumb_el(id, false, cx)),
+                StripItem::Frame(id) => row = row.child(self.thumb_el(id, false, &selected_set, &selected_ordered, cx)),
                 StripItem::Roll(rid) => {
                     let Some(r) = self.roll(rid) else { continue };
                     let focused = self.active_roll() == Some(rid);
@@ -863,7 +1101,7 @@ impl FrontierApp {
                             );
                         }
                         for &fid in &r.frames {
-                            group = group.child(self.thumb_el(fid, true, cx));
+                            group = group.child(self.thumb_el(fid, true, &selected_set, &selected_ordered, cx));
                         }
                         let after_edge =
                             cx.has_active_drag() && self.drop_target == Some(DropTarget::RollEdge { id: rid, after: true });
@@ -886,7 +1124,7 @@ impl FrontierApp {
             .bg(t::panel())
             .border_t_1()
             .border_color(t::border())
-            .on_drop(cx.listener(|this, d: &StripDrag, _, cx| this.perform_drop(d, cx)))
+            .on_drop(cx.listener(|this, d: &StripDrag, window, cx| this.perform_drop(d, window.modifiers(), cx)))
             .child(
                 // strip actions
                 div()
@@ -901,7 +1139,7 @@ impl FrontierApp {
                     .border_color(t::border())
                     .child(
                         button("newroll", if multi { "Group into roll" } else { "New roll" }, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.new_roll_from_selection(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.new_roll_from_selection(window, cx))),
                     )
                     .child(
                         div()
@@ -984,20 +1222,37 @@ impl FrontierApp {
                 }
                 cx.notify();
             })));
-        let roll_frames = r.frames.clone();
+        let roll_frames = Arc::new(r.frames.clone());
         let rf2 = roll_frames.clone();
         let rf3 = roll_frames.clone();
         let rf4 = roll_frames.clone();
+        let rf5 = roll_frames.clone();
         let rname = r.name.clone();
+        let whole_roll_selected = !r.frames.is_empty() && self.selected.len() >= r.frames.len() && {
+            let sel: HashSet<FrameId> = self.selected.iter().copied().collect();
+            r.frames.iter().all(|f| sel.contains(f))
+        };
+        let whole_roll_flipped = whole_roll_selected
+            && r.frames.iter().all(|id| self.idx_of(*id).is_some_and(|i| self.frames[i].params.flip));
         Some(
-            section("Roll")
+            section_body()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child(r.name.clone()))
-                        .child(div().text_size(px(11.0)).text_color(t::text_faint()).child(format!("{n} photo{}", if n == 1 { "" } else { "s" }))),
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(r.name.clone()),
+                        )
+                        .child(div().flex_none().text_size(px(11.0)).text_color(t::text_faint()).child(format!("{n} photo{}", if n == 1 { "" } else { "s" }))),
                 )
                 .child(field_row("Name", self.text_field("f-name", Field::RollName(rid), "Unique roll name", cx).into_any_element()))
                 .child(field_row("Film", self.text_field("f-film", Field::RollFilm(rid), "e.g. Kodak Portra", cx).into_any_element()))
@@ -1009,7 +1264,8 @@ impl FrontierApp {
                         .flex()
                         .gap(px(6.0))
                         .child(button("roll-select", "Select all", false).flex_1().on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected = roll_frames.clone();
+                            this.selected = (*roll_frames).clone();
+                            this.anchor = roll_frames.first().copied();
                             this.roll_focus = Some(rid);
                             if let Some(&first) = roll_frames.first() {
                                 if !this.current_id().is_some_and(|c| roll_frames.contains(&c)) {
@@ -1023,12 +1279,23 @@ impl FrontierApp {
                             this.sync_to(&rf2, &format!("\u{201c}{name}\u{201d}"), cx)
                         }))),
                 )
+                // Roll-wide rotate & flip only while the whole roll is the
+                // selection; with single photos selected, the toolbar acts on
+                // just those.
+                .when(whole_roll_selected, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
+                            .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
+                            .child(button("roll-flip", "Flip Roll", whole_roll_flipped).flex_1().on_click(cx.listener(move |this, _, _, cx| this.flip_frames(&rf5, cx)))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
-                        .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
                         .child(button("roll-export", "Export…", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.export_roll(rid, cx)))),
                 )
                 .child(

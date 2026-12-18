@@ -13,7 +13,6 @@ name = "fscli"
 path = "src/bin/fscli.rs"
 
 [dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "tiff", "png", "rayon"] }
 rawler = "0.8.0"
 rayon = "1.10"
@@ -24,9 +23,22 @@ anyhow = "1"
 smallvec = "1"
 futures = "0.3"
 
+# GPUI per platform. macOS: runtime-compiled Metal shaders, so only the
+# Command Line Tools are needed. Windows: DirectX shaders are compiled at build
+# time with fxc.exe from the Windows SDK; the manifest enables per-monitor DPI.
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 objc = "0.2"
 block = "0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+gpui = { version = "0.2.2" }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"
 
 [profile.dev]
 opt-level = 1

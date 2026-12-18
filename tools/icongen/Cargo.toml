@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 # Standalone helper (not part of the app build): rasterises assets/icon.svg
-# into a macOS .iconset.
+# into a macOS .iconset or a Windows .ico (assets/icon.ico is checked in).
 [workspace]
 
 [dependencies]
