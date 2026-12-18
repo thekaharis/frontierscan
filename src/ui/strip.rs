@@ -471,6 +471,9 @@ impl FrontierApp {
             self.refresh(true);
             self.commit_thumb();
         }
+        if ids.len() > 1 {
+            self.set_status(format!("Flipped {} photos", ids.len()));
+        }
         cx.notify();
     }
 
@@ -1223,11 +1226,14 @@ impl FrontierApp {
         let rf2 = roll_frames.clone();
         let rf3 = roll_frames.clone();
         let rf4 = roll_frames.clone();
+        let rf5 = roll_frames.clone();
         let rname = r.name.clone();
         let whole_roll_selected = !r.frames.is_empty() && self.selected.len() >= r.frames.len() && {
             let sel: HashSet<FrameId> = self.selected.iter().copied().collect();
             r.frames.iter().all(|f| sel.contains(f))
         };
+        let whole_roll_flipped = whole_roll_selected
+            && r.frames.iter().all(|id| self.idx_of(*id).is_some_and(|i| self.frames[i].params.flip));
         Some(
             section_body()
                 .child(
@@ -1273,18 +1279,23 @@ impl FrontierApp {
                             this.sync_to(&rf2, &format!("\u{201c}{name}\u{201d}"), cx)
                         }))),
                 )
+                // Roll-wide rotate & flip only while the whole roll is the
+                // selection; with single photos selected, the toolbar acts on
+                // just those.
+                .when(whole_roll_selected, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
+                            .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
+                            .child(button("roll-flip", "Flip Roll", whole_roll_flipped).flex_1().on_click(cx.listener(move |this, _, _, cx| this.flip_frames(&rf5, cx)))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .gap(px(6.0))
-                        // Roll-wide rotation only while the whole roll is the
-                        // selection; with single photos selected, the toolbar
-                        // rotates just those (these used to rotate the whole
-                        // roll whenever a photo inside it was shown).
-                        .when(whole_roll_selected, |d| {
-                            d.child(button("roll-rotl", "\u{21BA} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf3, -1, cx))))
-                                .child(button("roll-rotr", "\u{21BB} Roll", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.rotate_frames(&rf4, 1, cx))))
-                        })
                         .child(button("roll-export", "Export…", false).flex_1().on_click(cx.listener(move |this, _, _, cx| this.export_roll(rid, cx)))),
                 )
                 .child(
