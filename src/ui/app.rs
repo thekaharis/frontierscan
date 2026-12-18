@@ -21,6 +21,8 @@ mod strip;
 use strip::*;
 #[path = "catalog_ui.rs"]
 mod catalog_ui;
+#[path = "update_ui.rs"]
+mod update_ui;
 use super::text_edit::TextEdit;
 
 use std::cell::RefCell;
@@ -49,6 +51,7 @@ actions!(
         RotateRight,
         SaveCatalogue,
         SaveCatalogueAs,
+        CheckForUpdates,
         Quit
     ]
 );
@@ -230,6 +233,8 @@ pub struct FrontierApp {
     catalog_path: Option<PathBuf>,
     /// Bumped when the session is replaced, so stale background loads stop.
     session_gen: u64,
+    /// New releases on GitHub (see `update_ui`).
+    updates: update_ui::Updates,
 }
 
 impl FrontierApp {
@@ -279,6 +284,7 @@ impl FrontierApp {
             last_angle_origin: None,
             catalog_path: None,
             session_gen: 0,
+            updates: Default::default(),
         }
     }
 
@@ -2534,6 +2540,7 @@ impl Render for FrontierApp {
             }))
             .on_action(cx.listener(|this, _: &SaveCatalogue, _, cx| this.save_catalogue(false, cx)))
             .on_action(cx.listener(|this, _: &SaveCatalogueAs, _, cx| this.save_catalogue(true, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(true, cx)))
             .on_action(cx.listener(|this, _: &ExportAll, _, cx| {
                 if this.editing.is_none() {
                     this.export_all(cx);
@@ -2676,6 +2683,7 @@ impl Render for FrontierApp {
                     .child(div().flex_1().flex().flex_col().min_w_0().child(self.viewer(cx)).when(!self.frames.is_empty(), |d| d.child(self.filmstrip(cx))))
                     .child(self.sidebar(cx)),
             )
+            .children(self.update_bar(cx))
     }
 }
 

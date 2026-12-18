@@ -15,6 +15,17 @@ scripts/bundle-macos.sh --install         # …and copy to ~/Applications
 
 The app bundle includes an icon rendered from [`assets/icon.svg`](assets/icon.svg) (via `tools/icongen`, a small resvg-based helper) and an ad-hoc signature. It registers as an *alternate* editor for JPEG, TIFF, PNG and camera RAW files, and for folders, so it shows up in Finder's "Open With" without taking over your defaults. Files dropped on the Dock icon open too.
 
+## Updates
+
+The app checks GitHub for a newer release a few seconds after launch and every six hours after that (*frontierscan → Check for Updates…* checks right away). When one is out, a slim bar along the bottom of the window says *Update available*. Click it for *Update Now*, *What's New* or *Later* (Later hides the bar until a newer release, or until you check by hand):
+
+- **macOS:** the release's source is downloaded and built with `scripts/bundle-macos.sh`, and the new `frontierscan.app` replaces the running one (or goes to `~/Applications` when you started a dev build). This needs Rust and the Command Line Tools. The source and its build folders stay in `~/Library/Caches/FrontierScan/updates`, so later updates only recompile what changed. When the build is done, the bar says *Restart to update*.
+- **Windows:** building needs the Windows SDK, so the release's prebuilt files are used: the installer when frontierscan was installed with it, otherwise the portable zip, whose `.exe` files are swapped in place.
+
+The repository is private, so the check needs a GitHub login: the GitHub CLI's (`gh auth login`) or a token in `GITHUB_TOKEN`, `GH_TOKEN` or `FRONTIERSCAN_GITHUB_TOKEN`. `FRONTIERSCAN_NO_UPDATE_CHECK=1` turns the automatic check off. If an update fails, *Show log* reveals `update.log`.
+
+**Releasing:** bump `version` in `Cargo.toml`, commit, then tag `v<version>` and publish a GitHub release for that tag. The Windows workflow attaches its builds to the release (and fails if the tag and version disagree).
+
 ## How the inversion works
 
 The model is the same one an enlarger and RA-4 paper implement (see `src/engine/pipeline.rs`).

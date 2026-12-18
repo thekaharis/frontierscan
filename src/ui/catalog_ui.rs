@@ -263,7 +263,7 @@ impl FrontierApp {
     }
 }
 
-async fn ask(cx: &mut AsyncApp, win: AnyWindowHandle, level: PromptLevel, msg: &str, detail: &str, answers: &[&str]) -> Option<usize> {
+pub(super) async fn ask(cx: &mut AsyncApp, win: AnyWindowHandle, level: PromptLevel, msg: &str, detail: &str, answers: &[&str]) -> Option<usize> {
     let rx = win.update(cx, |_, window, cx| window.prompt(level, msg, Some(detail), answers, cx)).ok()?;
     rx.await.ok()
 }

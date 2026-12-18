@@ -75,7 +75,14 @@ fn main() {
         })
         .detach();
         cx.set_menus(vec![
-            Menu { name: "frontierscan".into(), items: vec![MenuItem::action("Quit frontierscan", Quit)] },
+            Menu {
+                name: "frontierscan".into(),
+                items: vec![
+                    MenuItem::action("Check for Updates…", CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit frontierscan", Quit),
+                ],
+            },
             Menu {
                 name: "File".into(),
                 items: vec![
@@ -134,6 +141,7 @@ fn main() {
                     app.set_window(handle);
                     app.start_pinch(cx);
                     app.listen_for_opened_files(open_rx, cx);
+                    app.start_update_checks(cx);
                     if !initial.is_empty() {
                         app.open_paths(initial, cx);
                     }
